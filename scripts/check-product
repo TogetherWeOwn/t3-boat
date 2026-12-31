@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+shopt -s nullglob
+manifests=(product/*/Cargo.toml)
+scripts/check-probes
+
+scratch=$(mktemp -d /tmp/t3-product.XXXXXXXX)
+trap 'rm -rf -- "$scratch"' EXIT
+
+for manifest in "${manifests[@]}"; do
+    package=${manifest%/*}
+    lockfile=$package/Cargo.lock
+    if [[ ! -f $lockfile ]] || ! git cat-file -e "HEAD:$lockfile" 2>/dev/null; then
+        printf 'Missing committed lockfile for %s\n' "$manifest" >&2
+        exit 1
+    fi
+
+    printf 'Checking Rust package %s\n' "$package"
+    (
+        cd -- "$package"
+        export CARGO_TARGET_DIR="$scratch/${package##*/}-target"
+        cargo fmt --all -- --check
+        cargo test --locked
+        cargo clippy --locked --all-targets -- -D warnings
+    )
+done
+
+if [[ -f product/edge/package.json ]]; then
+    printf 'Checking Node package product/edge\n'
+    if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)'; then
+        echo 'product/edge requires Node 22 or newer.' >&2
+        exit 1
+    fi
+    mkdir -- "$scratch/edge"
+    tar -C product/edge --exclude=node_modules -cf - . | tar -C "$scratch/edge" -xf -
+    (
+        cd -- "$scratch/edge"
+        export npm_config_cache="$scratch/npm-cache" npm_config_audit=false npm_config_fund=false
+        npm ci --ignore-scripts
+        npm test
+    )
+fi
+
+for suite in scripts/test-*; do
+    if [[ -f $suite && -x $suite ]]; then
+        printf 'Running %s\n' "$suite"
+        "$suite"
+    fi
+done

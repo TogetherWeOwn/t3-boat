@@ -1,0 +1,64 @@
+# Stock T3 Code compatibility
+
+The P01 baseline pins stock T3 Code v0.1.18 at source revision
+`54edf6af83e72fefa86c2977afdd762b9075101c`. The runtime probe uses the official
+`t3-0.1.18-linux-x64.tar.gz` release with SHA-256
+`f0e117ca1fd9319a6161db432f99db7f51ef26d59e1efdb5dd3001eab97f75b2`.
+[Upstream source](https://github.com/pingdotgg/t3code/tree/54edf6af83e72fefa86c2977afdd762b9075101c)
+[Official release](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18)
+
+## Run the checks
+
+```sh
+scripts/check-product
+scripts/check-probes
+```
+
+`check-product` runs the offline probe suites and checks any product packages
+present in the checkout. CI runs it on pushes to `main` and pull requests.
+It requires at least one offline suite under `probes/*/test_offline.py`.
+Each independent `product/*/Cargo.toml` needs a committed `Cargo.lock`.
+It runs Cargo format checks, locked tests and locked Clippy on all targets
+with warnings denied. If `product/edge/package.json` exists, it uses Node 22+
+and runs `npm ci --ignore-scripts` followed by `npm test` in a temporary copy.
+It also runs executable `scripts/test-*` suites from the repository root.
+
+The live probe is an explicit opt-in on a Linux x86_64 machine with Python
+3.12+, Git with `worktree add --orphan` support, and writable space in
+`/tmp`. The default live invocation uses curl to fetch the public archive.
+A local archive takes the same digest and version checks. An unavailable
+archive, digest mismatch, missing prerequisite or failed assertion exits
+nonzero with a short failure message.
+
+```sh
+scripts/check-probes --live
+scripts/check-probes --live --archive /tmp/t3-0.1.18-linux-x64.tar.gz
+```
+
+## What the live probe exercises
+
+1. Verify the archive before extraction and check `t3 --version`. Run
+   `t3 serve --no-browser --host 127.0.0.1` with temporary `HOME` and
+   `T3CODE_HOME`. Read the server's chosen port from its runtime record,
+   verify its PID and origin, and wait for `GET /.well-known/t3/environment`.
+2. Register a synthetic repository with `t3 project add PATH`. Use
+   `t3 thread list --project PATH --json` to resolve that project and read
+   its empty thread list through the running server.
+3. Stop the server with SIGTERM and wait for clean exit. Move the state,
+   repository and linked worktree aside and copy them back to their
+   original paths. Restart, match the descriptor and on-disk
+   `userdata/environment-id` against the original identity, and list
+   threads by the same path again. Check both worktrees' Git registration,
+   branches, index bytes, unstaged edits and untracked files.
+4. Start a server with a fresh `T3CODE_HOME`. Confirm a new environment ID
+   and require the same project-path query to exit 1 with the
+   project-not-found error.
+
+The fixture uses unborn Git branches and synthetic files. The probe
+discards stock server output and prints only fixed results. Stock
+processes receive a restricted environment with telemetry disabled and
+Git as the only tool on their initial PATH. Node's HTTP(S) proxy points to
+a reserved, non-listening loopback port and bypasses the proxy for T3's
+loopback address. The test scope is local startup and stopped-state
+restore. Provider runs, user pairing, existing thread history, remote
+access, live backups and Boat lifecycle are outside this baseline.
