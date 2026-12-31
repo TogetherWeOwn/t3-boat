@@ -1,0 +1,34 @@
+[Unit]
+Description=Private T3 Code Boat runtime
+Requires=t3-boat-app.service
+After=t3-boat-app.service
+PartOf=t3-boat-app.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=t3-boat-runtime
+Group=t3-boat-runtime
+LoadCredential=runtime.json:/etc/t3-boat/runtime.json
+LoadCredential=environment-id:/etc/t3-boat/environment-id
+ExecStart=/opt/t3-boat/t3-boat-runtime serve %d/runtime.json %d/environment-id
+TimeoutStartSec=75s
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=/srv/t3-boat/data
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target
