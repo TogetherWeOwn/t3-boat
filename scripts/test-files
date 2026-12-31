@@ -1,0 +1,371 @@
+#!/usr/bin/python3 -I
+"""Offline tests using synthetic host state and an actual Unix HTTP socket."""
+
+from contextlib import redirect_stdout
+from copy import deepcopy
+from http.server import BaseHTTPRequestHandler
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import socketserver
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+SOURCE = Path(__file__).resolve().parents[1] / "deploy/files/t3-boat-files-check"
+loader = importlib.machinery.SourceFileLoader("files_check", str(SOURCE))
+check = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+# Compile in memory so the checkout stays free of bytecode and build output.
+exec(compile(SOURCE.read_bytes(), str(SOURCE), "exec"), check.__dict__)
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="t3-files-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.gate = self.root / "gate"
+        self.mount = self.gate / "mount"
+        self.cache = self.root / "cache"
+        self.proc = self.root / "proc"
+        self.rc = self.root / "run/rc.sock"
+        self.stamp = self.root / "stamp"
+        settings = self.root / "mount.env"
+        self.bucket = "synthetic-bucket"
+        self.files = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+        self.app = SimpleNamespace(pw_uid=self.files.pw_uid + 1)
+        self.data = self.cache / "vfs/files" / self.bucket
+        self.meta = self.cache / "vfsMeta/files" / self.bucket
+        self.peer_pid = os.getpid()
+        self.self_info = self.proc / "self/mountinfo"
+        self.peer_info = self.proc / str(self.peer_pid) / "mountinfo"
+        self.service_info = self.root / "service-info"
+        self.app_info = self.root / "app-info"
+        for directory in (self.mount, self.data, self.meta, self.rc.parent,
+                          self.self_info.parent, self.peer_info.parent):
+            directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        for directory in (self.cache, self.cache / "vfs", self.cache / "vfsMeta"):
+            directory.chmod(0o700)
+        self.gate.chmod(0o710)
+        self.mount.chmod(0o700)
+        settings.write_text(f"BUCKET={self.bucket}\nAPP_UID={self.app.pw_uid}\n")
+        self.service_info.write_text(f"MainPID={self.peer_pid}\nInvocationID={'a' * 32}\n")
+        self.app_info.write_text("LoadState=loaded\nActiveState=inactive\nMainPID=0\n")
+        (self.peer_info.parent / "status").write_text(f"Uid:\t{self.files.pw_uid}\t" +
+                                                     f"{self.files.pw_uid}\t" * 2 +
+                                                     f"{self.files.pw_uid}\n")
+        systemctl = self.root / "systemctl"
+        systemctl.write_text("#!/usr/bin/python3\n"
+                             "from pathlib import Path\n"
+                             "import sys\n"
+                             "assert sys.argv[1:3] == ['--no-pager', 'show']\n"
+                             "outputs = {\n"
+                             "    ('--property=MainPID,InvocationID', 't3-boat-files.service'):"
+                             " 'service-info',\n"
+                             "    ('--property=LoadState,ActiveState,MainPID', 't3-boat-app.service'):"
+                             " 'app-info',\n"
+                             "}\n"
+                             "print(Path(__file__).with_name(outputs[tuple(sys.argv[3:])]).read_text(),"
+                             " end='')\n")
+        systemctl.chmod(0o700)
+
+        self.fuse_device = os.makedev(0, 42)
+        self.fuse_row = (f"71 10 0:42 / {self.mount} rw,nosuid,nodev - fuse.rclone t3-boat-files "
+                         f"rw,user_id={self.files.pw_uid},group_id={self.files.pw_gid},"
+                         "default_permissions,allow_other\n")
+        self.cache_row = (f"72 10 {check.device(self.cache.stat())} / {self.cache} rw "
+                          "- ext4 /dev/synthetic rw\n")
+        self.mount_tables()
+        self.usage = SimpleNamespace(f_blocks=12 * check.GIB // 4096, f_frsize=4096,
+                                     f_bavail=4 * check.GIB // 4096, f_favail=4096)
+        self.disk = dict(path=str(self.data), pathMeta=str(self.meta), bytesUsed=0,
+                         erroredFiles=0, uploadsInProgress=0, uploadsQueued=0, outOfSpace=False)
+        self.stats = dict(fs=f"files:{self.bucket}", diskCache=self.disk,
+                          opt=dict(CacheMode="full", CacheMaxSize=check.MAX_CACHE,
+                                   CacheMinFreeSpace=check.MIN_FREE))
+        self.marker = dict(Path=check.MARKER, IsDir=False, Size=6)
+        self.rc_calls = []
+        self.offline = False
+        self.on_probe = None
+        self.on_stats = None
+        self.live_mount = True
+        real_lstat = Path.lstat
+
+        def fake_lstat(path):
+            result = real_lstat(path)
+            fields = list(result)
+            if path == self.gate:
+                fields[4] = 0
+            elif path == self.mount and self.live_mount:
+                fields[2] = self.fuse_device
+                fields[4] = self.app.pw_uid
+            return os.stat_result(fields)
+
+        self.enterContext(patch.multiple(check, GATE=self.gate, MOUNT=self.mount, CACHE=self.cache,
+                                         PROC=self.proc, RC=self.rc, STAMP=self.stamp,
+                                         SETTINGS=settings, SYSTEMCTL=str(systemctl)))
+        self.enterContext(patch.object(check, "accounts", return_value=(self.app, self.files)))
+        self.enterContext(patch.object(Path, "lstat", fake_lstat))
+        self.enterContext(patch.object(os, "statvfs", return_value=self.usage))
+
+        fixture = self
+
+        class RCHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers["Content-Length"])
+                request = json.loads(self.rfile.read(length))
+                fixture.rc_calls.append((self.path, request))
+                if self.path == "/vfs/stats" and request == {}:
+                    if fixture.on_stats:
+                        fixture.on_stats()
+                    self.respond(200, fixture.stats)
+                elif self.path == "/operations/stat" and request == {
+                        "fs": f"files:{fixture.bucket}", "remote": check.MARKER,
+                        "opt": {"filesOnly": True}}:
+                    if fixture.on_probe:
+                        fixture.on_probe()
+                    if fixture.offline:
+                        self.respond(502, {"error": "synthetic upstream detail"})
+                    else:
+                        self.respond(200, {"item": fixture.marker})
+                else:
+                    self.respond(400, {})
+
+            def respond(self, code, payload):
+                data = json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *_):
+                pass
+
+        server = socketserver.UnixStreamServer(str(self.rc), RCHandler)
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+
+    def mount_tables(self, fuse=None, cache=None, peer=None):
+        listing = (self.cache_row if cache is None else cache) + (
+            self.fuse_row if fuse is None else fuse)
+        self.self_info.write_text(listing)
+        self.peer_info.write_text(listing if peer is None else peer)
+
+    def guard(self):
+        check.check("guard")
+
+    def pair(self, key="report.txt", record=None):
+        for directory in (self.data, self.meta):
+            (directory / key).parent.mkdir(parents=True, exist_ok=True)
+        (self.data / key).write_bytes(b"synthetic file\n")
+        (self.meta / key).write_text(json.dumps(record if record is not None else {
+            "Dirty": False, "Size": 15, "Fingerprint": "", "Rs": None,
+            "ATime": "2026-01-01T00:00:00Z", "ModTime": "2026-01-01T00:00:00Z",
+        }))
+
+    def test_healthy_drain_and_repeat(self):
+        self.pair()
+        check.check("record")
+        self.rc_calls.clear()
+        self.guard()
+        self.guard()
+        self.assertEqual([path for path, _ in self.rc_calls],
+                         ["/vfs/stats", "/operations/stat", "/vfs/stats"] * 2)
+
+    def test_preflight_safe_underlying_directory(self):
+        self.mount_tables(fuse="")
+        self.live_mount = False
+        check.check("preflight")
+        (self.mount / "shadow").touch()
+        with self.assertRaisesRegex(check.Veto, "underlying mount directory is nonempty"):
+            check.check("preflight")
+        (self.mount / "shadow").unlink()
+        self.mount.chmod(0o777)
+        with self.assertRaisesRegex(check.Veto, "directory ownership, mode or ACL mismatch"):
+            check.check("preflight")
+
+    def test_wrong_mount_identity_and_stacking(self):
+        check.check("record")
+        for wrong in ("wrong-source", "wrong-kind", "wrong-root", "wrong-owner", "no-permissions",
+                      "absent", "stacked", "nested", "wrong-namespace", "shared-cache"):
+            with self.subTest(wrong=wrong):
+                variants = {
+                    "wrong-source": {"fuse": self.fuse_row.replace("rclone t3-boat-files", "rclone other")},
+                    "wrong-kind": {"fuse": self.fuse_row.replace("fuse.rclone", "fuse.other")},
+                    "wrong-root": {"fuse": self.fuse_row.replace("0:42 / ", "0:42 /sub ")},
+                    "wrong-owner": {"fuse": self.fuse_row.replace("user_id=", "other=")},
+                    "no-permissions": {"fuse": self.fuse_row.replace("default_permissions,", "")},
+                    "absent": {"fuse": ""},
+                    "stacked": {"fuse": self.fuse_row * 2},
+                    "nested": {"fuse": self.fuse_row + self.fuse_row.replace(str(self.mount),
+                                                                          str(self.mount / "nested"))},
+                    "wrong-namespace": {"peer": self.cache_row},
+                    "shared-cache": {"cache": self.cache_row * 2},
+                }
+                self.mount_tables(**variants[wrong])
+                with self.assertRaises(check.Veto):
+                    self.guard()
+
+    def test_wrong_rc_peer_and_private_directory(self):
+        check.check("record")
+        wrong_peer = self.peer_pid + 1
+        wrong_info = self.proc / str(wrong_peer)
+        wrong_info.mkdir()
+        (wrong_info / "mountinfo").write_text(self.self_info.read_text())
+        self.service_info.write_text(f"MainPID={wrong_peer}\nInvocationID={'a' * 32}\n")
+        with self.assertRaisesRegex(check.Veto, "wrong control socket peer"):
+            check.check("record")
+        self.rc.parent.chmod(0o755)
+        with self.assertRaisesRegex(check.Veto, "directory ownership, mode or ACL mismatch"):
+            check.check("record")
+
+    def test_wrong_vfs_remote_options_and_cache_paths(self):
+        base = deepcopy(self.stats)
+        for key, update in (("fs", "files:other"), ("opt", {}), ("diskCache", {"path": "/elsewhere"})):
+            with self.subTest(key=key):
+                self.stats = deepcopy(base)
+                if key == "diskCache":
+                    self.stats[key].update(update)
+                elif key == "opt":
+                    self.stats[key]["CacheMode"] = "off"
+                else:
+                    self.stats[key] = update
+                with self.assertRaisesRegex(check.Veto, "wrong VFS"):
+                    check.check("record")
+
+    def test_running_app_unit_vetoes_even_without_a_visible_process(self):
+        check.check("record")
+        self.app_info.write_text("LoadState=loaded\nActiveState=activating\nMainPID=0\n")
+        with self.assertRaisesRegex(check.Veto, "t3-boat-app.service is not stopped"):
+            self.guard()
+
+    def test_veto_active_writer_even_with_empty_queue(self):
+        check.check("record")
+        active = self.proc / str(self.peer_pid + 1)
+        active.mkdir()
+        self.assertEqual(self.disk["uploadsQueued"], 0)
+        (active / "status").write_text(f"Uid:\t{self.app.pw_uid}\t91\t91\t91\n")
+        with self.assertRaisesRegex(check.Veto, "t3-app processes still present"):
+            self.guard()
+        (active / "status").unlink()
+        active.rmdir()
+        self.guard()
+        self.gate.chmod(0o711)
+        with self.assertRaisesRegex(check.Veto, "directory ownership, mode or ACL mismatch"):
+            self.guard()
+
+    def test_dirty_unknown_malformed_and_orphaned_cache(self):
+        self.pair()
+        check.check("record")
+        metadata = self.meta / "report.txt"
+        clean = metadata.read_text()
+        for raw in (clean.replace("false", "true"), clean.replace("false", "0"), "{}",
+                    clean.replace('"Rs": null', '"Rs": [NaN]'),
+                    clean.replace('"Rs": null', '"Rs": [{"Pos": 0}]'),
+                    clean[:-1], clean.replace('"Dirty": false', '"Dirty": true, "Dirty": false')):
+            with self.subTest(raw=raw):
+                metadata.write_text(raw)
+                with self.assertRaises((check.Veto, ValueError)):
+                    self.guard()
+        metadata.unlink()
+        with self.assertRaisesRegex(check.Veto, "cache data and metadata do not match"):
+            self.guard()
+        metadata.symlink_to(self.data / "report.txt")
+        with self.assertRaisesRegex(check.Veto, "unexpected cache entry"):
+            self.guard()
+        metadata.unlink()
+        metadata.write_text(clean)
+        self.guard()
+
+    def test_old_remote_dirty_metadata_and_missing_active_tree(self):
+        self.pair()
+        check.check("record")
+        other = self.cache / "vfsMeta/files/old-bucket"
+        other.mkdir()
+        (other / "report.txt").write_text('{"Dirty":true}')
+        with self.assertRaisesRegex(check.Veto, "dirty or unknown cache metadata"):
+            self.guard()
+        (other / "report.txt").unlink()
+        (self.meta / "report.txt").unlink()
+        self.meta.rmdir()
+        with self.assertRaises(FileNotFoundError):
+            self.guard()
+
+    def test_queued_uploads_active_uploads_errors_and_cache_pressure(self):
+        check.check("record")
+        for key, value, reason in (
+                ("uploadsQueued", 1, "uploads pending"), ("uploadsInProgress", 1, "uploads pending"),
+                ("erroredFiles", 1, "cache or upload errors"),
+                ("bytesUsed", check.MAX_CACHE, "cache full"),
+                ("outOfSpace", True, "cache full"), ("uploadsQueued", False, "unknown upload")):
+            with self.subTest(key=key, value=value):
+                disk = self.disk.copy()
+                self.disk[key] = value
+                with self.assertRaisesRegex(check.Veto, reason):
+                    self.guard()
+                self.disk.update(disk)
+        available = self.usage.f_bavail
+        self.usage.f_bavail = check.MIN_FREE // self.usage.f_frsize
+        with self.assertRaisesRegex(check.Veto, "cache full"):
+            self.guard()
+        self.usage.f_bavail = available
+        self.usage.f_favail = 0
+        with self.assertRaisesRegex(check.Veto, "cache full"):
+            self.guard()
+
+    def test_pending_upload_appears_during_check(self):
+        check.check("record")
+        self.on_probe = lambda: self.disk.update(uploadsInProgress=1)
+        with self.assertRaisesRegex(check.Veto, "uploads pending"):
+            self.guard()
+
+    def test_offline_missing_marker_and_retry(self):
+        check.check("record")
+        self.offline = True
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(os, "geteuid", return_value=0):
+            self.assertEqual(check.main(["_check", "guard"]), 1)
+        self.assertEqual(output.getvalue(), "bucket probe failed\n")
+        self.offline = False
+        marker, self.marker = self.marker, None
+        with self.assertRaisesRegex(check.Veto, "bucket probe marker missing or invalid"):
+            self.guard()
+        self.marker = marker
+        self.guard()
+
+    def test_unrecorded_remount_and_remount_during_check(self):
+        check.check("record")
+        remount = self.fuse_row.replace("71 10", "73 10")
+        self.mount_tables(fuse=remount)
+        with self.assertRaisesRegex(check.Veto, "unrecorded mount or remount"):
+            self.guard()
+        self.mount_tables()
+        self.on_probe = lambda: self.mount_tables(fuse=remount)
+        with self.assertRaisesRegex(check.Veto, "mount changed during check"):
+            self.guard()
+        self.on_probe = None
+        check.check("record")  # A new, deliberate service startup.
+        self.guard()
+
+    def test_watchdog_bounds_a_stalled_check(self):
+        sleeper = self.root / "blocked-check.py"
+        sleeper.write_text("import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                           "time.sleep(20)\n")
+        with patch.object(check, "__file__", str(sleeper)):
+            start = time.monotonic()
+            self.assertEqual(check.guarded("guard"), (1, "check timed out"))
+            self.assertLess(time.monotonic() - start, 3.0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

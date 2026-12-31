@@ -1,0 +1,368 @@
+#!/usr/bin/python3 -I
+"""Root-only, bounded checks for the optional mount and manual maintenance."""
+
+import http.client
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+GATE = Path("/srv/t3-boat-files")
+MOUNT = GATE / "mount"
+CACHE = Path("/var/cache/t3-boat-files")
+RC = Path("/run/t3-boat-files/rc.sock")
+STAMP = Path("/run/t3-boat-files.generation")
+SETTINGS = Path("/etc/t3-boat-files/mount.env")
+PROC = Path("/proc")
+SYSTEMCTL = "/usr/bin/systemctl"
+SERVICE = "t3-boat-files.service"
+MARKER = "t3-boat-health.txt"
+GIB = 1024**3
+MAX_CACHE = 8 * GIB
+MIN_FREE = GIB
+
+
+class Veto(Exception):
+    pass
+
+
+def require(condition, reason):
+    if not condition:
+        raise Veto(reason)
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    require(len(pairs) == len(result), "ambiguous JSON")
+    return result
+
+
+def invalid_constant(_):
+    raise Veto("invalid JSON value")
+
+
+def json_object(raw):
+    value = json.loads(raw, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+    require(isinstance(value, dict), "unknown JSON response")
+    return value
+
+
+def accounts():
+    app = pwd.getpwnam("t3-app")
+    files = pwd.getpwnam("t3-files")
+    require(0 not in (app.pw_uid, files.pw_uid, files.pw_gid)
+            and app.pw_uid != files.pw_uid
+            and files.pw_gid not in os.getgrouplist(app.pw_name, app.pw_gid), "wrong local accounts")
+    return app, files
+
+
+def target(app):
+    match = re.fullmatch(r"BUCKET=([a-z0-9][a-z0-9-]{1,61}[a-z0-9])\nAPP_UID=([1-9][0-9]*)\n",
+                         SETTINGS.read_text())
+    require(match and int(match[2]) == app.pw_uid, "wrong mount.env")
+    return match[1]
+
+
+def private_dir(path, uid, gid, mode):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == mode
+            and (info.st_uid, info.st_gid) == (uid, gid)
+            and "system.posix_acl_access" not in os.listxattr(path),
+            "directory ownership, mode or ACL mismatch")
+    return info
+
+
+def mounts(pid="self"):
+    entries = []
+    for line in (PROC / str(pid) / "mountinfo").read_text().splitlines():
+        left, right = line.split(" - ", 1)
+        mount_id, parent, device, root, point, flags, *_ = left.split()
+        kind, source, options = right.split()
+        entries.append((point, mount_id, parent, device, root, kind, source, flags, options))
+    require(entries, "mountinfo unavailable")
+    return entries
+
+
+def mount_at(entries, path, kind, source=None, required_options=()):
+    point = str(path)
+    matches = [row for row in entries if row[0] == point]
+    require(len(matches) == 1 and not any(row[0].startswith(point + "/") for row in entries),
+            "missing, stacked or nested mount")
+    row = matches[0]
+    require(row[4] == "/" and row[5] == kind and (source is None or row[6] == source)
+            and "rw" in row[7].split(",") and set(required_options) <= set(row[8].split(",")),
+            "wrong mount identity")
+    return row
+
+
+def device(info):
+    return f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}"
+
+
+def cache_mount(entries, files):
+    row = mount_at(entries, CACHE, "ext4")
+    info = private_dir(CACHE, files.pw_uid, files.pw_gid, 0o700)
+    require(device(info) == row[3]
+            and sum(entry[3] == row[3] for entry in entries) == 1, "cache filesystem is shared")
+    usage = os.statvfs(CACHE)
+    require(0 < usage.f_blocks * usage.f_frsize <= 12 * GIB, "cache filesystem is unbounded")
+    return row
+
+
+def service_properties(service, *properties):
+    result = subprocess.run(
+        [SYSTEMCTL, "--no-pager", "show", "--property=" + ",".join(properties), service],
+        capture_output=True, check=True, text=True, timeout=1,
+    )
+    return dict(line.split("=", 1) for line in result.stdout.splitlines())
+
+
+def service_generation():
+    fields = service_properties(SERVICE, "MainPID", "InvocationID")
+    pid = int(fields["MainPID"])
+    invocation = fields["InvocationID"]
+    require(pid > 1 and re.fullmatch(r"[a-f0-9]{32}", invocation)
+            and invocation != "0" * 32, "rclone service identity unavailable")
+    return pid, invocation
+
+
+def identity(app, files):
+    entries = mounts()
+    cache = cache_mount(entries, files)
+    fuse = mount_at(entries, MOUNT, "fuse.rclone", "t3-boat-files",
+                    ("allow_other", "default_permissions", f"user_id={files.pw_uid}",
+                     f"group_id={files.pw_gid}"))
+    root = MOUNT.lstat()
+    require(stat.S_ISDIR(root.st_mode) and stat.S_IMODE(root.st_mode) == 0o700
+            and root.st_uid == app.pw_uid and device(root) == fuse[3], "wrong FUSE root")
+    pid, invocation = service_generation()
+    peer_mounts = mounts(pid)
+    require(fuse in peer_mounts and cache in peer_mounts, "rclone mount namespace mismatch")
+    private_dir(RC.parent, files.pw_uid, files.pw_gid, 0o700)
+    control = RC.lstat()
+    require(stat.S_ISSOCK(control.st_mode) and control.st_uid == files.pw_uid,
+            "wrong control socket")
+    return {"fuse": list(fuse), "cache": list(cache), "pid": pid, "invocation": invocation,
+            "socket": [control.st_dev, control.st_ino]}
+
+
+def rpc(generation, files, endpoint, payload):
+    conn = http.client.HTTPConnection("localhost", timeout=1.5)
+    try:
+        conn.sock = socket.socket(socket.AF_UNIX)
+        conn.sock.settimeout(1.5)
+        conn.sock.connect(str(RC))
+        peer = conn.sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        require(struct.unpack("3i", peer) == (generation["pid"], files.pw_uid, files.pw_gid),
+                "wrong control socket peer")
+        conn.request("POST", "/" + endpoint, json.dumps(payload),
+                     {"Content-Type": "application/json", "Connection": "close"})
+        with conn.getresponse() as response:
+            require(response.status == 200,
+                    "bucket probe failed" if endpoint == "operations/stat" else "RC check failed")
+            raw = response.read(65537)
+        require(len(raw) <= 65536, "oversized RC response")
+        return json_object(raw)
+    finally:
+        conn.close()
+
+
+def vfs_cache(generation, files, bucket):
+    state = rpc(generation, files, "vfs/stats", {})
+    options = state["opt"]
+    disk = state["diskCache"]
+    require(state["fs"] == f"files:{bucket}" and options["CacheMode"] == "full"
+            and options["CacheMaxSize"] == MAX_CACHE and options["CacheMinFreeSpace"] == MIN_FREE
+            and disk["path"] == str(CACHE / "vfs" / "files" / bucket)
+            and disk["pathMeta"] == str(CACHE / "vfsMeta" / "files" / bucket),
+            "wrong VFS remote, options or cache paths")
+    return disk
+
+
+def clean_counters(disk):
+    for key in ("uploadsQueued", "uploadsInProgress", "erroredFiles", "bytesUsed"):
+        require(type(disk[key]) is int and disk[key] >= 0, "unknown upload or cache counters")
+    require(disk["uploadsQueued"] == disk["uploadsInProgress"] == 0, "uploads pending")
+    require(disk["erroredFiles"] == 0, "cache or upload errors")
+    usage = os.statvfs(CACHE)
+    require(disk["outOfSpace"] is False and disk["bytesUsed"] < MAX_CACHE
+            and usage.f_bavail * usage.f_frsize > MIN_FREE and usage.f_favail > 0,
+            "cache full or space unknown")
+
+
+def writer_gate(app, files):
+    private_dir(GATE, 0, files.pw_gid, 0o710)
+    state = service_properties("t3-boat-app.service", "LoadState", "ActiveState", "MainPID")
+    require(state == {"LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0"},
+            "t3-boat-app.service is not stopped")
+    # Veto readers and idle processes too. An open handle may not be queued yet.
+    for process in PROC.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            fields = (process / "status").read_text().splitlines()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        rows = [line.split()[1:] for line in fields if line.startswith("Uid:")]
+        require(len(rows) == 1 and len(rows[0]) == 4, "process credentials unavailable")
+        ids = rows[0]
+        require(app.pw_uid not in map(int, ids), "t3-app processes still present")
+
+
+def walk_error(error):
+    raise error
+
+
+def cache_files(root, files, cache_device, metadata):
+    base = private_dir(root, files.pw_uid, files.pw_gid, 0o700)
+    require(device(base) == cache_device, "wrong cache tree device")
+    found = set()
+    for directory, dirs, names, fd in os.fwalk(root, onerror=walk_error):
+        require(device(os.fstat(fd)) == cache_device, "wrong cache tree device")
+        directories = set(dirs)
+        for name in dirs + names:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            require(info.st_uid == files.pw_uid and device(info) == cache_device
+                    and (stat.S_ISDIR(info.st_mode) if name in directories
+                         else stat.S_ISREG(info.st_mode) and info.st_nlink == 1),
+                    "unexpected cache entry")
+            if name in directories:
+                continue
+            found.add(str((Path(directory) / name).relative_to(root)))
+            if metadata:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+                    before = os.fstat(stream.fileno())
+                    require(before == info and 0 < before.st_size <= 1024**2,
+                            "cache metadata changed or has unknown size")
+                    record = json_object(stream.read(1024**2 + 1))
+                    after = os.fstat(stream.fileno())
+                    require((after.st_mtime_ns, after.st_ctime_ns, after.st_size)
+                            == (before.st_mtime_ns, before.st_ctime_ns, before.st_size),
+                            "cache metadata changed")
+                require(record.get("Dirty") is False
+                        and type(record.get("Size")) is int and record["Size"] >= 0
+                        and all(isinstance(record.get(key), str)
+                                for key in ("ModTime", "ATime", "Fingerprint"))
+                        and (record["Rs"] is None or isinstance(record["Rs"], list)),
+                        "dirty or unknown cache metadata")
+                for interval in record["Rs"] or ():
+                    require(isinstance(interval, dict)
+                            and all(type(interval.get(key)) is int and interval[key] >= 0
+                                    for key in ("Pos", "Size")),
+                            "unknown cache range metadata")
+    return found
+
+
+def write_stamp(generation):
+    fd, name = tempfile.mkstemp(prefix=".t3-boat-files.", dir=STAMP.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(generation, stream)
+        os.replace(name, STAMP)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def check(action):
+    app, files = accounts()
+    bucket = target(app)
+    private_dir(GATE, 0, files.pw_gid, 0o710)
+    if action == "preflight":
+        entries = mounts()
+        require(not any(row[0] == str(MOUNT) or row[0].startswith(str(MOUNT) + "/")
+                        for row in entries), "a mount already covers the files directory")
+        cache_mount(entries, files)
+        private_dir(MOUNT, files.pw_uid, files.pw_gid, 0o700)
+        require(not any(MOUNT.iterdir()), "underlying mount directory is nonempty")
+        return
+
+    generation = identity(app, files)
+    if action == "record":
+        vfs_cache(generation, files, bucket)
+        require(identity(app, files) == generation, "mount changed during startup")
+        write_stamp(generation)
+        return
+
+    require(json_object(STAMP.read_bytes()) == generation, "unrecorded mount or remount")
+    writer_gate(app, files)
+    disk = vfs_cache(generation, files, bucket)
+    clean_counters(disk)
+    cache_device = generation["cache"][3]
+    for path in (disk["path"], disk["pathMeta"]):
+        private_dir(Path(path), files.pw_uid, files.pw_gid, 0o700)
+    # Scan both complete trees, including entries left by an earlier remote.
+    data = cache_files(CACHE / "vfs", files, cache_device, False)
+    metadata = cache_files(CACHE / "vfsMeta", files, cache_device, True)
+    require(data == metadata, "cache data and metadata do not match")
+    marker = rpc(generation, files, "operations/stat",
+                 {"fs": f"files:{bucket}", "remote": MARKER, "opt": {"filesOnly": True}})["item"]
+    require(marker and marker["Path"] == MARKER and marker["IsDir"] is False
+            and marker["Size"] == 6, "bucket probe marker missing or invalid")
+    clean_counters(vfs_cache(generation, files, bucket))
+    writer_gate(app, files)
+    require(identity(app, files) == generation and json_object(STAMP.read_bytes()) == generation,
+            "mount changed during check")
+
+
+def guarded(action):
+    # Keep a blocked kernel or RC operation in the child. Never wait for its
+    # exit after the deadline, and publish success only after it has exited.
+    child = subprocess.Popen(
+        [sys.executable, "-I", __file__, "_check", action], start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        output, _ = child.communicate(timeout=2.5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.stdout.close()
+        try:
+            child.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            pass
+        return 1, "check timed out"
+    if child.returncode != 0:
+        return 1, output.strip() or "check failed"
+    return 0, "ready for manual unmount" if action == "guard" else action + " ok"
+
+
+def main(args):
+    actions = ("guard", "preflight", "record")
+    if os.geteuid() != 0:
+        print("veto: run as root")
+        return 1
+    if len(args) == 2 and args[0] == "_check" and args[1] in actions:
+        try:
+            check(args[1])
+        except Veto as error:
+            print(error)
+            return 1
+        except (OSError, ValueError, KeyError, TypeError, StopIteration, RecursionError,
+                subprocess.SubprocessError, http.client.HTTPException):
+            print("mount, cache, process or RC state unavailable")
+            return 1
+        return 0
+    if len(args) != 1 or args[0] not in actions:
+        print("usage: t3-boat-files-check {guard|preflight|record}")
+        return 2
+    code, message = guarded(args[0])
+    print(("veto: " if code else "") + message)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
