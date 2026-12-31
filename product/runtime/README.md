@@ -11,7 +11,7 @@ This is an unofficial single-owner host for stock T3 Code **0.1.18** on a dedica
    cargo build --release --locked --manifest-path product/runtime/Cargo.toml
    ```
 
-2. Stage the resulting `t3-boat-runtime` binary and the official `t3-0.1.18-linux-x64.tar.gz` on the dedicated machine. Use systemd with file credentials and the `%d` credential-directory specifier, Bash, GNU core utilities/tar/diff, `flock`, `runuser`, `useradd`, and `ss`. Run the installer from a trusted copy of `deploy/runtime`, with the two unit files and `t3-policy.json` beside it. The installer copies and verifies the archive before extraction. It refuses to overwrite different installed files, including an existing T3 policy. [Official T3 Code v0.1.18 release](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18)
+2. Stage the resulting `t3-boat-runtime` binary and the official `t3-0.1.18-linux-x64.tar.gz` on the dedicated machine. Use systemd with file credentials and the `%d` credential-directory specifier, Bash, GNU core utilities/tar/diff, `awk`, `flock`, `runuser`, `useradd`, and `ss`. Run the installer from a trusted copy of `deploy/runtime`, with the two unit files and `t3-policy.json` beside it. The installer copies and verifies the archive before extraction. It refuses to overwrite different installed files, including an existing T3 policy. [Official T3 Code v0.1.18 release](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18)
 
    ```sh
    sudo deploy/runtime/install.sh install "$CARGO_TARGET_DIR/release/t3-boat-runtime" \
@@ -50,7 +50,7 @@ sudo -u t3-app env HOME=/srv/t3-boat/data T3CODE_HOME=/srv/t3-boat/data/.t3 \
 - The runtime requires the configured token and accepts a supplied Origin only when it exactly matches `BOAT_ORIGIN`. The proxy removes private credentials, caller-supplied forwarding headers, hop-by-hop headers, and trailers. It sets `Host`, `X-Forwarded-Host`, and `X-Forwarded-Proto` for the public HTTPS address and rewrites an existing `Origin` to `PUBLIC_ORIGIN`. It preserves stock T3 credentials, the request target, streaming HTTP data, and WebSocket traffic. A missing or wrong runtime token returns **401** and a wrong Origin returns **403**. Malformed or repeated boundary headers return **400**.
 - Keep `/_t3` and its descendants off the browser-facing routes. The sole control request is authenticated `GET /_t3/ready` with no body or query. The runtime probes the stock `/.well-known/t3/environment` descriptor at startup and on every readiness request. A valid descriptor with the pinned UUID and supported version returns **200**, `Cache-Control: no-store`, and `{"ok":true,"environmentId":"<pinned UUID>","version":"0.1.18"}`. Unavailable, invalid, wrong-version, or wrong-identity stock responses return an empty **503**. Other control paths return **404**. The runtime has no stop endpoint or automatic sleep behavior.
 - Relative redirects resolve under the public bookmark. Stock redirects to the configured Boat origin or the stock loopback port are rewritten to the public origin. A redirect to a different destination, or an ambiguous `Location`, returns an empty **502**. This includes third-party HTTP redirects. Host-only T3 cookies pass through. The runtime token stays valid until the configuration changes and the runtime is restarted. T3 session expiry is enforced by stock T3.
-- `t3-boat-runtime validate CONFIG` checks the configuration. `discover CONFIG` prints the UUID of a compatible stock descriptor without opening the proxy port. `verify CONFIG PIN` checks the live descriptor against the pin. `serve CONFIG PIN` performs that check before listening. The pin file contains the canonical UUID with an optional final newline.
+- `t3-boat-runtime validate CONFIG` checks the configuration. `discover CONFIG` prints the UUID of a compatible stock descriptor without opening the proxy port. `verify CONFIG PIN` checks the live descriptor against the pin. `serve CONFIG PIN` performs that check before listening. Use `-` for `CONFIG` to read JSON from standard input. Bootstrap uses this to pass the root-only configuration across `runuser`. The pin file contains the canonical UUID with an optional final newline.
 
 ## Checks
 
@@ -65,3 +65,11 @@ python3 -B tests/stock.py "$CARGO_TARGET_DIR/debug/t3-boat-runtime" /path/to/ver
 ```
 
 The Rust tests use synthetic HTTP and WebSocket servers on loopback. The opt-in stock smoke test requires free ports 3773 and 8787 and a checksum-verified stock bundle. It uses a fresh temporary home and synthetic credentials to test restart, the pinned identity, browser pairing, secure cookies, a WebSocket ping and pong, expiry of a stock bearer credential, and readiness after stock exits.
+
+Run the installer regression as root inside a fresh, disposable Linux x86-64 systemd fixture with only loopback, with the installer prerequisites and `curl` available. Discard the fixture after the check.
+
+```sh
+deploy/runtime/test-install.sh --disposable /path/to/t3-boat-runtime /path/to/t3-0.1.18-linux-x64.tar.gz
+```
+
+The test uses the real install paths and synthetic configuration. It checks private file and directory modes, systemd credentials, loopback listeners, pinned readiness, reruns, and recovery after a rejected pin. To exercise a PAM-supplied permissive umask, the disposable fixture's `/etc/pam.d/runuser` can include `session optional pam_umask.so umask=0022 nousergroups`.

@@ -1,5 +1,6 @@
 {
   "schemaVersion": 1,
+  "organization": "T3 Code on Boat",
   "limits": {
     "connect": false,
     "telemetry": false,

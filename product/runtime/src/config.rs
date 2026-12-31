@@ -1,4 +1,8 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::{self, Read},
+    path::Path,
+};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use http::HeaderValue;
@@ -25,7 +29,13 @@ pub(crate) struct Config {
 
 impl Config {
     pub(crate) fn read(path: &Path) -> Result<Self, &'static str> {
-        Self::parse(&fs::read(path).map_err(|_| "cannot read runtime configuration")?)
+        let data = if path == Path::new("-") {
+            let mut data = Vec::new();
+            io::stdin().read_to_end(&mut data).map(|_| data)
+        } else {
+            fs::read(path)
+        };
+        Self::parse(&data.map_err(|_| "cannot read runtime configuration")?)
     }
 
     pub(crate) fn parse(data: &[u8]) -> Result<Self, &'static str> {

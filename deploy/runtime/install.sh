@@ -97,7 +97,7 @@ install_release() {
     [[ $(id -u "$APP_USER") != "$(id -u "$RUNTIME_USER")" ]] || fail "service users must have distinct UIDs"
     directory /srv/t3-boat 755 root root
     directory "$DATA" 700 "$APP_USER" "$APP_USER"
-    runuser -u "$APP_USER" -- mkdir -p -- "$DATA/.t3" "$DATA/projects"
+    runuser -u "$APP_USER" -- mkdir -p -m 700 -- "$DATA/.t3" "$DATA/projects"
     check_directory "$DATA/.t3" 700 "$APP_USER" "$APP_USER"
     check_directory "$DATA/projects" 700 "$APP_USER" "$APP_USER"
 
@@ -109,9 +109,9 @@ install_release() {
     printf 'Installed units and binaries. Set up %s, then run bootstrap.\n' "$CONFIG"
 }
 
-discover() {
-    # Root opens the configuration. The descriptor is fetched as the runtime user.
-    runuser -u "$RUNTIME_USER" -- "$RUNTIME" discover /dev/stdin < "$CONFIG"
+with_config() {
+    # Root opens the configuration for the runtime user's inherited stdin.
+    runuser -u "$RUNTIME_USER" -- "$RUNTIME" "$1" - < "$CONFIG"
 }
 
 check_listener() {
@@ -129,14 +129,14 @@ bootstrap() {
     local id state
     protected_file "$RUNTIME" 755
     protected_file "$CONFIG" 600
-    runuser -u "$RUNTIME_USER" -- "$RUNTIME" validate /dev/stdin < "$CONFIG"
+    with_config validate
 
     state=$(systemctl show --property=ActiveState --value "$RUNTIME_UNIT")
     if ! present "$PIN" && [[ $state != inactive && $state != failed ]]; then
         fail "runtime must be stopped before pinning an environment"
     fi
     systemctl start "$APP_UNIT"
-    id=$(discover)
+    id=$(with_config discover)
     check_listener
     if present "$PIN"; then
         protected_file "$PIN" 600
@@ -156,7 +156,7 @@ bootstrap() {
                 disabled)
                     # The explicit first bootstrap authorizes restarting stock before relay.
                     systemctl restart "$APP_UNIT"
-                    [[ $(discover) == "$id" ]] || fail "stock T3 environment ID differs from the pin"
+                    [[ $(with_config discover) == "$id" ]] || fail "stock T3 environment ID differs from the pin"
                     check_listener
                     ;;
                 enabled) ;;
