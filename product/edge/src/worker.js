@@ -62,6 +62,39 @@ function methodNotAllowed(allow) {
   return json({ error: "Method not allowed" }, 405, { allow });
 }
 
+async function wakeRequest(request, call) {
+  const { method, headers } = request;
+  if (isUpgrade(request) || !["GET", "PUT", "DELETE"].includes(method)) {
+    return methodNotAllowed("GET, PUT, DELETE");
+  }
+  if (method === "GET") return call("wake");
+
+  const match = /^"(0|[1-9]\d{0,15})"$/.exec(headers.get("if-match") ?? "");
+  const revision = Number(match?.[1]);
+  if (!Number.isSafeInteger(revision) || revision >= Number.MAX_SAFE_INTEGER) {
+    return json({ error: 'Supply the current wake revision in If-Match, for example "0"' }, 428);
+  }
+  let at = null;
+  try {
+    const body = await boundedText(request, 32);
+    if (method === "PUT") {
+      if (!/^text\/plain(?:\s*;|$)/i.test(headers.get("content-type") ?? "") ||
+          !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(body)) {
+        throw new Error("Invalid UTC instant");
+      }
+      at = Date.parse(body);
+      if (new Date(at).toISOString() !== (body.length === 20 ? body.replace("Z", ".000Z") : body)) {
+        throw new Error("Invalid UTC instant");
+      }
+    } else if (body !== "") {
+      throw new Error("Unexpected body");
+    }
+  } catch {
+    return json({ error: "PUT requires an exact UTC instant in text/plain. DELETE requires an empty body." }, 400);
+  }
+  return call("write-wake", null, false, { revision, at });
+}
+
 async function login(request, conf) {
   if (request.method === "GET") return loginPage("/");
   if (request.method !== "POST") return methodNotAllowed("GET, POST");
@@ -92,11 +125,11 @@ async function route(request, env) {
   }
 
   const conf = config(env);
-  const call = (action, session = null, visit = false) => {
+  const call = (action, session = null, visit = false, change) => {
     const stub = env.INSTALLATION.get(env.INSTALLATION.idFromName("installation"));
     return stub.fetch("https://installation.invalid/", {
       method: "POST",
-      body: JSON.stringify({ action, session, visit }),
+      body: JSON.stringify({ action, session, visit, change }),
     });
   };
 
@@ -105,10 +138,12 @@ async function route(request, env) {
     [CONTROL + "operator/status", ["operator-status", "GET"]],
     [CONTROL + "operator/pause", ["pause", "POST"]],
     [CONTROL + "operator/unpause", ["unpause", "POST"]],
+    [CONTROL + "operator/wake", ["wake"]],
   ]).get(path);
   if (operator) {
     const key = /^Bearer (\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
     if (!await matchesSecret(conf, key, conf.operatorKey)) return json({ error: "Unauthorized" }, 401);
+    if (operator[0] === "wake") return wakeRequest(request, call);
     if (isUpgrade(request) || request.method !== operator[1]) return methodNotAllowed(operator[1]);
     return call(operator[0]);
   }

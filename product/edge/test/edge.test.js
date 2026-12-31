@@ -72,6 +72,7 @@ async function harness(t) {
         reply = { json: h.limits };
       }
       if (url.pathname === sandbox && record.method === "GET") {
+        if (h.delayMachine) await h.delayMachine.promise;
         reply = { json: { ok: true, sandbox: machine } };
       }
       if (url.pathname === sandbox + "/resume" && record.method === "POST") {
@@ -105,8 +106,8 @@ async function harness(t) {
       durableObjectsPersist: persist,
       workers: [
         {
-          name: "edge", modules: [{ type: "ESModule", path: "src/worker.js" },
-            ...["lifecycle", "boat", "protocol", "pages", "proxy"].map(name =>
+          name: "edge", modules: [{ type: "ESModule", path: "test/fixtures/installation.js" },
+            ...["worker", "lifecycle", "boat", "protocol", "pages", "proxy"].map(name =>
               ({ type: "ESModule", path: `src/${name}.js` }))],
           modulesRoot: root, compatibilityDate: "2026-01-07",
           bindings: { ...bindings, ...overrides }, outboundService: "upstream",
@@ -153,9 +154,26 @@ async function harness(t) {
     const cookie = response.headers.get("set-cookie")?.split(";", 1)[0];
     return { response, cookie };
   };
-  h.operator = (action, method = "GET", key = bindings.OPERATOR_KEY) => h.request("/_t3/operator/" + action, {
-    method, headers: { authorization: `Bearer ${key}` },
+  h.operator = (action, method = "GET", key = bindings.OPERATOR_KEY, init = {}) => h.request("/_t3/operator/" + action, {
+    ...init, method, headers: { authorization: `Bearer ${key}`, ...init.headers },
   });
+  h.wake = async () => {
+    const response = await h.operator("wake");
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  h.writeWake = (revision, at) => h.operator("wake", at === null ? "DELETE" : "PUT", bindings.OPERATOR_KEY, {
+    headers: { "if-match": `"${revision}"`, "content-type": "text/plain" }, body: at ?? undefined,
+  });
+  h.alarm = async (change = {}) => {
+    const namespace = await mf.getDurableObjectNamespace("INSTALLATION", "edge");
+    const stub = namespace.get(namespace.idFromName("installation"));
+    const response = await stub.fetch("https://installation.invalid/test-alarm", {
+      method: "POST", body: JSON.stringify(change),
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
   h.path = (pathname, method = "GET") => trace.filter(r => new URL(r.url).pathname === pathname && r.method === method);
   return h;
 }
@@ -164,9 +182,9 @@ function requestAs(cookie, headers = {}, init = {}) {
   return { ...init, headers: { cookie, ...headers } };
 }
 
-async function until(predicate, description) {
-  for (let i = 0; i < 100; i++) {
-    if (predicate()) return;
+async function until(predicate, description, attempts = 100) {
+  for (let i = 0; i < attempts; i++) {
+    if (await predicate()) return;
     await new Promise(resolve => setTimeout(resolve, 25));
   }
   assert.fail(description);
@@ -457,3 +475,247 @@ test("a confirmed resume leaves its stopped epoch latched and permits a later in
   assert.equal((await visit()).status, 200);
   assert.equal(h.path(sandbox + "/resume", "POST").length, 2);
 });
+
+test("wake controls require the operator and use exact UTC and idempotent revisions", async t => {
+  const h = await harness(t);
+  const path = "/_t3/operator/wake";
+  const { cookie } = await h.login();
+  const first = iso(60_000);
+  assert.equal((await h.wake()).state, "idle");
+  assert.equal(await h.alarm(), null);
+  for (const method of ["GET", "PUT", "DELETE"]) {
+    assert.equal((await h.request(path, requestAs(cookie, {}, { method }))).status, 401);
+    assert.equal((await h.operator("wake", method, bindings.OWNER_KEY)).status, 401);
+  }
+  assert.equal((await h.operator("wake", "POST")).status, 405);
+  assert.equal((await h.operator("wake", "PUT")).status, 428);
+  for (const value of ["2030-02-30T15:00:00Z", "2030-01-01T24:00:00Z",
+    "2030-01-01T15:00:00+00:00", "2030-01-01T15:00:00.1234Z", first + "\n", iso(-1000)]) {
+    assert.equal((await h.writeWake(0, value)).status, 400, value);
+  }
+  assert.equal((await h.wake()).revision, 0);
+  assert.deepEqual(h.trace, []);
+  await h.restart();
+  const candidates = [first, iso(70_000)];
+  const responses = await Promise.all(candidates.map(at => h.writeWake(0, at)));
+  assert.deepEqual(responses.map(r => r.status).sort(), [200, 412]);
+  // Discard the mutation receipt and recover it with the original precondition.
+  const selected = candidates[responses.findIndex(r => r.ok)];
+  const replay = await (await h.writeWake(0, selected)).json();
+  assert.deepEqual(replay, await h.wake());
+  assert.equal(replay.revision, 1);
+  assert.equal(replay.wakeAt, selected);
+  assert.deepEqual(replay.alarm, { at: Date.parse(selected), state: "confirmed" });
+  const second = iso(80_000);
+  assert.equal((await h.writeWake(1, second)).status, 200);
+  assert.equal(await h.alarm(), Date.parse(second));
+  assert.equal((await h.writeWake(0, selected)).status, 412);
+  assert.equal((await h.writeWake(1, null)).status, 412);
+  assert.equal((await h.writeWake(2, null)).status, 200);
+  const cancelled = await (await h.writeWake(2, null)).json();
+  assert.equal(cancelled.revision, 3);
+  assert.equal(cancelled.state, "cancelled");
+  assert.equal(await h.alarm(), null);
+  assert.deepEqual(h.trace, []);
+  assert.deepEqual(Object.keys(await (await h.operator("status")).json()).sort(),
+    ["phase", "paused", "observedAt", "expiresAt", "ttlSeconds", "renewal", "holdUntil",
+      "activityUntil", "autoUntil", "resume"].sort());
+});
+
+test("early, missing, late, cancelled and duplicate alarm deliveries fail closed", { timeout: 12_000 }, async t => {
+  const h = await harness(t);
+  const distant = iso(60_000);
+  assert.equal((await h.writeWake(0, distant)).status, 200);
+  assert.equal((await h.writeWake(1, iso(70_000))).status, 200);
+  const current = await h.wake();
+  await h.alarm({ at: Date.now() + 100 });
+  await until(async () => await h.alarm() === current.alarm.at, "stale early alarm restored the current time");
+  assert.deepEqual(h.trace, []);
+  await h.alarm({ at: null });
+  assert.equal((await h.wake()).alarm.state, "missing");
+  assert.equal(await h.alarm(), null);
+  assert.equal((await h.writeWake(1, current.wakeAt)).status, 200);
+  assert.equal(await h.alarm(), current.alarm.at);
+  await h.alarm({ at: Date.now() + 100, makeLate: true });
+  await until(async () => await h.alarm() === null, "late alarm was delivered");
+  assert.equal((await h.wake()).state, "missed");
+  assert.equal((await h.writeWake(2, iso(60_000))).status, 200);
+  assert.equal((await h.writeWake(3, null)).status, 200);
+  for (let i = 0; i < 2; i++) {
+    await h.alarm({ at: Date.now() + 100 });
+    await until(async () => await h.alarm() === null, "obsolete delivery was discarded");
+    assert.equal((await h.wake()).state, "cancelled");
+  }
+  const lost = iso(300);
+  assert.equal((await h.writeWake(4, lost)).status, 200);
+  await h.alarm({ at: null });
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, Date.parse(lost) - Date.now() + 40)));
+  assert.equal((await h.writeWake(4, lost)).status, 503);
+  assert.equal(await h.alarm(), null);
+  assert.deepEqual(h.trace, []);
+});
+
+for (const control of ["cancel", "replace", "pause"]) {
+  test(`${control} fences scheduled wake during Boat capacity read`, { timeout: 12_000 }, async t => {
+    const h = await harness(t);
+    const held = h.delayLimits = Promise.withResolvers();
+    t.after(() => held.resolve());
+    assert.equal((await h.writeWake(0, iso(500))).status, 200);
+    await until(() => h.path("/api/v1/limits").length === 1, "alarm reached the capacity check");
+    if (control === "pause") {
+      assert.equal((await h.operator("pause", "POST")).status, 200);
+      assert.equal((await h.writeWake(2, iso(60_000))).status, 409);
+      assert.equal((await h.wake()).state, "disarmed");
+      assert.equal(await h.alarm(), null);
+      held.resolve();
+      await until(async () => (await h.alarm({ details: true })).completed === 1,
+        "paused wake finished without a resume");
+      assert.equal(h.path(sandbox + "/resume", "POST").length, 0);
+      await h.restart();
+      assert.equal((await h.wake()).paused, true);
+      await h.alarm({ at: Date.now() + 100 });
+      await until(async () => await h.alarm() === null, "paused delivery was discarded");
+      assert.equal((await h.operator("unpause", "POST")).status, 200);
+      assert.equal((await h.wake()).state, "disarmed");
+      assert.equal(await h.alarm(), null);
+      assert.equal((await h.writeWake(0, iso(60_000))).status, 412);
+    } else {
+      const next = control === "cancel" ? null : iso(60_000);
+      assert.equal((await h.writeWake(1, next)).status, 200);
+      const revision = await h.wake();
+      assert.equal(revision.wakeAt, next);
+      held.resolve();
+      await until(async () => (await h.alarm({ details: true })).completed === 1,
+        "old reconciliation exited after losing authority");
+      assert.deepEqual(await h.wake(), revision);
+    }
+    held.resolve();
+    assert.equal(h.path(sandbox + "/resume", "POST").length, 0);
+    if (control === "pause") {
+      h.resume = () => { h.running(); return { status: 202 }; };
+      assert.equal((await h.writeWake(2, iso(500))).status, 200);
+      await until(async () => (await h.wake()).phase === "ready", "explicit wake after unpause became ready");
+      assert.equal(h.path(sandbox + "/resume", "POST").length, 1);
+    }
+  });
+}
+
+test("scheduled wake checks personal ownership, capacity and same-host readiness", { timeout: 12_000 }, async t => {
+  const h = await harness(t);
+  h.machine.access = "viewer";
+  assert.equal((await h.writeWake(0, iso(500))).status, 200);
+  await until(async () => (await h.wake()).phase === "unavailable", "wrong Boat owner was denied");
+  assert.equal(h.path("/api/v1/limits").length, 0);
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 0);
+  h.machine.access = "owner";
+  h.limits.activeSandboxes = h.limits.maxActiveSandboxes;
+  assert.equal((await h.writeWake(1, iso(500))).status, 200);
+  await until(async () => (await h.wake()).phase === "limits", "full capacity was denied");
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 0);
+  assert.equal(h.path("/_t3/ready").length, 0);
+  h.running();
+  h.readiness.environmentId = "wrong-environment";
+  assert.equal((await h.writeWake(2, iso(500))).status, 200);
+  await until(async () => (await h.wake()).phase === "unavailable", "wrong runtime was denied");
+  assert.equal(h.path("/_t3/ready").length, 1);
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 0);
+});
+
+test("unattended alarm survives restart and resolves a lost resume reply by readback", { timeout: 20_000 }, async t => {
+  const h = await harness(t);
+  const at = iso(1500);
+  h.resume = () => { h.running(); return { disconnect: true }; };
+  h.readyStatus = 503;
+  assert.equal((await h.writeWake(0, at)).status, 200);
+  await h.restart();
+  assert.equal((await h.wake()).wakeAt, at);
+  await until(async () => (await h.wake()).phase === "starting", "real wake attempted and read back readiness");
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 1);
+  const operation = (await (await h.operator("status")).json()).resume;
+  assert.ok(operation.at >= Date.parse(at));
+  assert.equal(operation.status, null);
+  assert.equal(operation.confirmedAt, null);
+  await h.restart();
+  h.readyStatus = 200;
+  await until(async () => (await h.wake()).phase === "ready", "read-only follow-up confirmed readiness", 480);
+  assert.equal((await h.wake()).state, "done");
+  assert.equal((await h.wake()).alarm.at, null);
+  assert.ok((await (await h.operator("status")).json()).resume.confirmedAt);
+  assert.equal((await (await h.operator("status")).json()).activityUntil, 0);
+  await h.alarm({ at: Date.now() + 100 });
+  await until(async () => await h.alarm() === null, "duplicate alarm was discarded after readiness");
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 1);
+  assert.equal(h.path(sandbox, "PATCH").length, 0);
+});
+
+test("browser and due alarm share one resume intent and both observe readiness", { timeout: 12_000 }, async t => {
+  const h = await harness(t);
+  const { cookie } = await h.login();
+  const held = h.delayLimits = Promise.withResolvers();
+  t.after(() => held.resolve());
+  const at = iso(500);
+  assert.equal((await h.writeWake(0, at)).status, 200);
+  const visit = h.request("/workspace", requestAs(cookie, doc));
+  await until(() => h.path("/api/v1/limits").length === 1, "browser reached capacity ahead of the timer");
+  await until(async () => (await h.wake()).state === "observing", "scheduled wake joined the browser");
+  h.resume = () => { h.running(); return { status: 202 }; };
+  held.resolve();
+  assert.equal(await (await visit).text(), "app /workspace");
+  await until(async () => (await h.wake()).phase === "ready", "alarm observed the same readiness");
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 1);
+  assert.equal(h.path("/api/v1/limits").length, 1);
+});
+
+test("a due wake still starts when it joins a read-only admission", { timeout: 12_000 }, async t => {
+  const h = await harness(t);
+  const { cookie } = await h.login();
+  const held = h.delayMachine = Promise.withResolvers();
+  t.after(() => held.resolve());
+  h.resume = () => { h.running(); return { status: 202 }; };
+  assert.equal((await h.writeWake(0, iso(500))).status, 200);
+  const probe = h.request("/api", requestAs(cookie));
+  await until(() => h.path(sandbox).length === 1, "read-only admission reached Boat");
+  await until(async () => (await h.wake()).state === "observing", "wake joined the read-only request");
+  held.resolve();
+  assert.equal((await probe).status, 503);
+  await until(async () => (await h.wake()).phase === "ready", "alarm became ready without browser wake authority");
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 1);
+});
+
+test("another scheduled wake cannot replay an uncertain resume for the same stop", { timeout: 12_000 }, async t => {
+  const h = await harness(t);
+  h.resume = () => ({ disconnect: true });
+  assert.equal((await h.writeWake(0, iso(500))).status, 200);
+  await until(async () => (await h.wake()).phase === "starting", "uncertain resume stayed pending");
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 1);
+  await h.restart();
+  assert.equal((await h.writeWake(1, iso(500))).status, 200);
+  await until(async () => (await h.wake()).phase === "starting", "second plan observed the prior intent");
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 1);
+  assert.equal(h.path("/api/v1/limits").length, 1);
+});
+
+test("wake replacement and cancellation preserve earlier renewal and renewal rearms the wake",
+  { timeout: 12_000 }, async t => {
+    const h = await harness(t);
+    const { cookie } = await h.login();
+    h.running(120_000);
+    assert.equal((await h.request("/", requestAs(cookie, doc))).status, 200);
+    const renewal = await h.alarm();
+    assert.ok(renewal > Date.now());
+    assert.equal((await h.writeWake(0, iso(60_000))).status, 200);
+    assert.deepEqual((await h.wake()).alarm, { at: renewal, state: "waiting-for-renewal" });
+    const earlier = iso(250);
+    assert.ok(Date.parse(earlier) < renewal);
+    assert.equal((await h.writeWake(1, earlier)).status, 200);
+    assert.equal(await h.alarm(), Date.parse(earlier));
+    assert.equal((await h.writeWake(2, null)).status, 200);
+    assert.equal(await h.alarm(), renewal);
+    const later = iso(60_000);
+    assert.equal((await h.writeWake(3, later)).status, 200);
+    await until(async () => (await (await h.operator("status")).json()).renewal === "extended",
+      "the original alarm renewed the lease");
+    assert.deepEqual((await h.wake()).alarm, { at: Date.parse(later), state: "confirmed" });
+    assert.equal(h.path(sandbox, "PATCH").length, 1);
+    assert.equal(h.path(sandbox + "/resume", "POST").length, 0);
+  });
