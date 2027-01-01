@@ -290,6 +290,7 @@ def exchange(url, headers, method="GET", data=None, json_response=True):
     opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
     try:
         req = request.Request(url, headers=headers, method=method, data=data)
+        req.add_header("User-Agent", "t3-boat-op/0.1")
         with opener.open(req, timeout=5) as response:
             if not json_response:
                 return response.status, response.headers

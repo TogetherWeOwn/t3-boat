@@ -41,7 +41,12 @@ port, script, *args = sys.argv[1:]
 def local(url, *args, **kwargs):
     parsed = urllib.parse.urlsplit(url)
     assert parsed.scheme == "https"
-    assert parsed.hostname in ("t3.example.test", "synthetic-8787.on.boat.dev", "boat.dev")
+    if parsed.path.startswith("/api/v1/"):
+        assert parsed.netloc == "boat.dev"
+    elif parsed.path == "/_t3/ready":
+        assert parsed.netloc == "synthetic-8787.on.boat.dev"
+    else:
+        assert parsed.netloc == "t3.example.test"
     local_url = parsed._replace(scheme="http", netloc="127.0.0.1:" + port).geturl()
     return Request(local_url, *args, **kwargs)
 urllib.request.Request = local
@@ -93,6 +98,8 @@ class Provider:
 
 @contextmanager
 def serve(provider):
+    unidentified = []
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
@@ -109,6 +116,8 @@ def serve(provider):
 
         def route(self):
             provider.calls.append((self.command, self.path))
+            if self.headers.get_all("User-Agent") != ["t3-boat-op/0.1"]:
+                unidentified.append(self.path)
             auth = self.headers.get("Authorization")
             if self.path.startswith("/api/v1/"):
                 if auth is None or auth.removeprefix("Bearer ") not in provider.boat_keys:
@@ -124,6 +133,8 @@ def serve(provider):
                 return self.respond(200, {"ok": True, "environmentId": provider.ready_id, "version": "0.1.18"})
             if self.path == "/_t3/login":
                 data = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                if provider.failure == "login-forbidden":
+                    return self.respond(403, {"detail": NOISE})
                 if self.headers.get("Origin") == ORIGIN and parse_qs(data).get("key") == [provider.keys["OWNER_KEY"]]:
                     return self.respond(303, headers={"Location": "/", "Set-Cookie": "__Host-t3-boat=synthetic"})
                 return self.respond(401)
@@ -134,6 +145,8 @@ def serve(provider):
                 if provider.failure == "redirect":
                     return self.respond(307, headers={"Location": "http://127.0.0.1:1/leak"})
                 if action == "status" and self.command == "GET":
+                    if provider.failure == "status-forbidden":
+                        return self.respond(403, {"detail": NOISE})
                     return self.respond(200, provider.status())
                 if action in ("pause", "unpause") and self.command == "POST":
                     if provider.failure != "lost-before":
@@ -152,6 +165,7 @@ def serve(provider):
         thread.start()
         try:
             yield str(server.server_port)
+            assert not unidentified, f"missing or incorrect operator User-Agent on {unidentified}"
         finally:
             server.shutdown()
             thread.join()
@@ -454,8 +468,10 @@ machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
             self.op("boat-check", "start", "--holds", self.holds, port=port, ok=False)
             provider.limits["nextStartDollars"] = 0
             self.assertEqual(self.op("boat-check", "start", "--holds", self.holds, port=port)["machine"], "archived")
-            provider.failure = "redirect"
-            self.assertIn("307", self.op("status", port=port, ok=False))
+            for provider.failure, code in (("status-forbidden", "403"), ("redirect", "307")):
+                before = len(provider.calls)
+                self.assertIn("HTTP " + code, self.op("status", port=port, ok=False))
+                self.assertEqual(provider.calls[before:], [("GET", "/_t3/operator/status")])
             provider.failure = None
             provider.status_patch = {"phase": [NOISE]}
             self.op("status", port=port, ok=False)
@@ -490,6 +506,16 @@ machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
             self.assertEqual(json.loads(new_path.read_text()), proposed)
             self.op("unpause", "--holds", self.holds, port=port, ok=False)
             self.op("rotate-finish", *options, "--rollback", port=port, ok=False)
+            provider.failure = "login-forbidden"
+            before = len(provider.calls)
+            self.assertIn("owner key change unconfirmed", self.op("rotate-finish", *options, port=port, ok=False))
+            self.assertEqual(provider.calls[before:], [
+                ("GET", f"/api/v1/sandboxes/{MACHINE}"),
+                ("GET", "/_t3/operator/status"), ("GET", "/_t3/operator/status"),
+                ("POST", "/_t3/login"),
+            ])
+            self.assertEqual(json.loads((self.state / "secrets.json").read_text()), keys)
+            provider.failure = None
             self.assertEqual(self.op("rotate-finish", *options, port=port)["rotation"], "active")
             self.assertEqual(self.op("rotate-finish", *options, port=port)["rotation"], "active")
             self.assertTrue(self.op("status", port=port)["paused"])

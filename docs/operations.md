@@ -346,6 +346,8 @@ retrying cleanup.
 
 ## Pause, resume and diagnose
 
+For [Cloudflare error 1010 on workers.dev](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1010/#requests-to-pages-projects-or-workersdev), verify that the operator sends `User-Agent: t3-boat-op/0.1`.
+
 ```bash
 op status
 # Review the owner lease page at /_t3/lease before pausing for maintenance.
