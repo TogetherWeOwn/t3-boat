@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BOAT_API = "https://boat.dev/api/v1"
 LIMIT = 256 * 1024
 MARGIN = 1200
+MAX_DATE_MS = 8_640_000_000_000_000  # JavaScript Date limit
 ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}"
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 TOKEN = r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]"
@@ -403,6 +404,103 @@ def control(state, action="status", *, holds=None):
         raise Invalid("Worker change unconfirmed; check status before retrying") from None
 
 
+def wake_time(value):
+    if matches(r"(?a)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z", value):
+        try:
+            return dt.datetime.fromisoformat(value[:-1] + "+00:00")
+        except ValueError:
+            pass
+    raise Invalid("expected an exact UTC wake time")
+
+
+def wake_status(body):
+    message = "unexpected Worker wake status"
+    fields = ("revision", "wakeAt", "state", "paused", "phase", "observedAt")
+    alarm = body.get("alarm")
+    require(set(fields) <= body.keys() and "error" not in body and body.get("ok", True) is True
+            and isinstance(alarm, dict) and {"state", "at"} <= alarm.keys(), message)
+    state, phase, observed = body["state"], body["phase"], body["observedAt"]
+    require(integer(body["revision"]) and type(body["paused"]) is bool
+            and state in ("idle", "armed", "observing", "done", "missed", "unconfirmed", "disarmed", "cancelled")
+            and (state == "idle") == (body["revision"] == 0)
+            and (state in ("idle", "cancelled")) == (body["wakeAt"] is None), message)
+    if phase is None:
+        require(observed is None and state != "done", message)
+    else:
+        require(isinstance(phase, str) and phase in PHASES and integer(observed, 1, MAX_DATE_MS)
+                and state in ("observing", "done", "disarmed", "unconfirmed"), message)
+
+    kind, at = alarm["state"], alarm["at"]
+    require((at is None or integer(at, 1, MAX_DATE_MS))
+            and kind in (None, "confirmed", "waiting-for-renewal", "missing", "unconfirmed"), message)
+    if body["wakeAt"] is not None:
+        millis = round(wake_time(body["wakeAt"]).timestamp() * 1000)
+        require(len(body["wakeAt"]) == 24 and millis > 0, message)
+    if kind is None:
+        # A renewal alarm can remain after the wake is cancelled.
+        require(state not in ("armed", "observing"), message)
+    else:
+        # An overdue pending wake can already read as missed or unconfirmed.
+        require(not body["paused"] and state in ("armed", "observing", "missed", "unconfirmed")
+                and (kind == "missing") == (at is None), message)
+        if state in ("armed", "missed"):
+            require((kind != "confirmed" or at == millis)
+                    and (kind != "waiting-for-renewal" or at < millis), message)
+        elif kind == "confirmed":
+            require(at > millis, message)
+    return {**{name: body[name] for name in fields}, "alarm": {"state": kind, "at": at}}
+
+
+def wake(state, args):
+    url = state["identity"]["PUBLIC_ORIGIN"] + "/_t3/operator/wake"
+    headers = bearer(state["keys"]["OPERATOR_KEY"])
+
+    def read():
+        return wake_status(get_json(url, headers, "Worker wake"))
+
+    if args.command == "wake-status":
+        return read()
+    require(len(args.revision) == 1 and matches(r"0|[1-9][0-9]{0,15}", args.revision[0]), "invalid wake revision")
+    revision = int(args.revision[0])
+    require(integer(revision + 1), "invalid wake revision")
+    setting = args.command == "wake-set"
+    desired = None
+    if setting:
+        target = wake_time(args.utc)
+        require(target > dt.datetime.now(dt.timezone.utc), "wake time must be in the future")
+        desired = target.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def matches_change(view):
+        return (view["revision"] == revision + 1 and view["wakeAt"] == desired
+                and view["state"] == ("armed" if setting else "cancelled"))
+
+    current = read()
+    # Only the original precondition can replay the last change and repair a missing alarm.
+    require(current["revision"] == revision or matches_change(current), "wake revision changed; check wake-status")
+    write_headers = {**headers, "Accept": "application/json", "If-Match": f'"{revision}"'}
+    if setting:
+        require(not current["paused"], "Worker is paused")
+        boat_check(state, args.holds, "activate")
+        require(target > dt.datetime.now(dt.timezone.utc), "wake time must be in the future")
+        write_headers["Content-Type"] = "text/plain"
+    try:
+        code, body = exchange(url, write_headers, "PUT" if setting else "DELETE",
+                              args.utc.encode() if setting else None)
+    except Invalid:
+        code = None
+    if code is not None and code < 500:
+        require(code == 200, f"Worker wake returned HTTP {code}; check wake-status")
+    unconfirmed = "wake change unconfirmed; check wake-status"
+    try:
+        result = wake_status(body) if code == 200 else read()
+    except Invalid:
+        raise Invalid(unconfirmed) from None
+    require(matches_change(result), unconfirmed)
+    if setting:
+        require(result["alarm"]["state"] in ("confirmed", "waiting-for-renewal"), unconfirmed)
+    return result
+
+
 def timestamp(value):
     if matches(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", value):
         try:
@@ -704,6 +802,13 @@ def arguments():
         commands.add_parser(command).add_argument("file", type=Path)
     for command in ("dry-run", "bundle", "ready", "status", "pause"):
         commands.add_parser(command)
+    commands.add_parser("wake-status")
+    for command in ("wake-set", "wake-cancel"):
+        sub = commands.add_parser(command, allow_abbrev=False)
+        sub.add_argument("--revision", action="append", required=True, metavar="N")
+        if command == "wake-set":
+            sub.add_argument("utc", metavar="UTC")
+            sub.add_argument("--holds", required=True, type=Path)
     gate = commands.add_parser("boat-check")
     gate.add_argument("purpose", choices=("running", "start", "archived", "activate"))
     for command in ("trial-bundle", "unpause", "rotate-stage", "rotate-finish"):
@@ -796,11 +901,13 @@ def run(args, root):
         readiness(state)
     elif command == "boat-check":
         return boat_check(state, args.holds, args.purpose)
-    elif command in ("status", "pause", "unpause"):
+    elif command in ("status", "pause", "unpause", "wake-status", "wake-set", "wake-cancel"):
         require(state.get("environment") and {"BOAT_API_KEY", "BOAT_PORT_AUTH"} <= keys.keys(),
                 "complete setup before operating the Worker")
-        if command == "unpause":
+        if command == "unpause" or command.startswith("wake-"):
             require(state.get("rotation", {}).get("result") != "pending", "finish credential rotation first")
+        if command.startswith("wake-"):
+            return wake(state, args)
         return control(state, command, holds=getattr(args, "holds", None))
     elif command in ("rotate-stage", "rotate-finish"):
         return rotate(args, root, state)

@@ -77,25 +77,23 @@ Pause and logout affect new admissions. Requests already admitted can finish. Ac
 
 The wake is off until the operator explicitly sets a plan. Create the job independently in stock T3, then choose a future wake time before that job with time for Boat to resume and T3 to become ready. Use `YYYY-MM-DDTHH:mm:ssZ` or `YYYY-MM-DDTHH:mm:ss.sssZ`. Replace or cancel the wake yourself when the T3 job changes. The gateway has no access to the job schedule.
 
-Use your bookmark in place of the example host, a future UTC instant in place of the sample, and your operator key already available to your shell.
+Use the [operator CLI](../operator/README.md) with the automatic installation's private `state` directory and `holds` file from the [operations guide](../../docs/operations.md). The CLI reads the operator key internally. Run one step at a time, substituting a future UTC instant and the revision you reviewed.
 
 ```sh
-wake=https://t3.example.com/_t3/operator/wake
-curl -sS -H "Authorization: Bearer ${OPERATOR_KEY}" "$wake"
+op() { product/operator/t3-boat-op --state "$state" "$@"; }
+op wake-status
 
 # Create when the returned revision is 0.
-curl -sS -X PUT -H "Authorization: Bearer ${OPERATOR_KEY}" -H 'If-Match: "0"' \
-  -H 'Content-Type: text/plain' --data-binary '2030-01-02T03:04:05.000Z' "$wake"
+op wake-set 2030-01-02T03:04:05Z --revision 0 --holds "$holds"
 
 # Replace when the returned revision is 1.
-curl -sS -X PUT -H "Authorization: Bearer ${OPERATOR_KEY}" -H 'If-Match: "1"' \
-  -H 'Content-Type: text/plain' --data-binary '2030-01-02T03:08:05.000Z' "$wake"
+op wake-set 2030-01-02T03:08:05.123Z --revision 1 --holds "$holds"
 
 # Cancel when the returned revision is 2.
-curl -sS -X DELETE -H "Authorization: Bearer ${OPERATOR_KEY}" -H 'If-Match: "2"' "$wake"
+op wake-cancel --revision 2
 ```
 
-After a lost mutation reply, repeat the same request with the original `If-Match`. If it is still the latest change, the response reports the current state of that revision. An exact retry can restore a missing alarm while the wake time is still in the future. A stale revision returns `412` with the current plan. A missing or invalid precondition returns `428`. Pause disarms the plan and invalidates its revision. Cancellation, replacement and pause can fence a pending resume up until the Boat request has been sent.
+After a lost reply the CLI reads back once. If uncertain, check `op wake-status`. Retry only the same command with the original `--revision` while the requested time is still in the future. An exact retry can restore a missing alarm. The CLI quotes the revision in `If-Match`. The Worker returns `412` for a stale revision and `428` for a missing or invalid precondition. Pause disarms the plan and invalidates its revision. Cancellation, replacement and pause can fence a pending resume up until the Boat request has been sent.
 
 `wakeAt` preserves the scheduled instant. The alarm readback `alarm.at` is in Unix milliseconds. `confirmed` means the stored alarm matched the current plan. `waiting-for-renewal` means the shared alarm is set for an earlier lease check and that check must arm the wake. `missing` or `unconfirmed` indicates a plan without a confirmed wake alarm. The gateway will not start the machine before the chosen instant or send a scheduled resume more than 60 seconds late. A missing or late alarm can leave the wake `missed`. There is no separate fallback timer.
 

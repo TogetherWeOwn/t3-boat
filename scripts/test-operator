@@ -29,6 +29,11 @@ MACHINE = "bx_23456789"
 SECRET = "boat_synthetic_fixture_only"
 PORT_TOKEN = "private-fixture-port"
 NOISE = "synthetic-private-upstream-diagnostic"
+WAKE = "/_t3/operator/wake"
+IDLE = {"revision": 0, "wakeAt": None, "state": "idle", "paused": False,
+        "phase": None, "observedAt": None, "alarm": {"state": None, "at": None}}
+ARMED = {**IDLE, "revision": 1, "wakeAt": "2090-01-02T03:04:05.000Z", "state": "armed",
+         "alarm": {"state": "confirmed", "at": 3787009445000}}
 
 # Map the socket destination and protocol and optionally freeze the trial clock.
 # Production URL construction, urllib, refusal of redirects and response parsing run unchanged.
@@ -84,6 +89,8 @@ class Provider:
         self.keys = keys
         self.boat_keys = {keys["BOAT_API_KEY"]} if "BOAT_API_KEY" in keys else set()
         self.calls = []
+        self.wake_replies = []
+        self.wake_writes = []
         self.failure = None
         self.status_patch = {}
         self.trial_deadline = None
@@ -166,6 +173,20 @@ def serve(provider):
                 action = self.path.rsplit("/", 1)[-1]
                 if provider.failure == "redirect":
                     return self.respond(307, headers={"Location": "http://127.0.0.1:1/leak"})
+                if self.path == WAKE:
+                    if self.command != "GET":
+                        provider.wake_writes.append((self.command, self.headers.get_all("If-Match"),
+                                                     self.headers.get("Content-Type"),
+                                                     self.rfile.read(int(self.headers.get("Content-Length", 0)))))
+                    if not provider.wake_replies:
+                        return self.respond(500)
+                    reply = provider.wake_replies.pop(0)
+                    if reply is None:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        return
+                    if isinstance(reply, int):
+                        return self.respond(reply, {"error": NOISE})
+                    return self.respond(200, {**reply, "extra": NOISE})
                 if action == "status" and self.command == "GET":
                     if provider.failure == "status-forbidden":
                         return self.respond(403, {"detail": NOISE})
@@ -181,6 +202,8 @@ def serve(provider):
 
         do_GET = route
         do_POST = route
+        do_PUT = route
+        do_DELETE = route
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever)
@@ -790,6 +813,135 @@ machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
         runtime.symlink_to(self.key)
         self.op("init", *self.coordinates, "--expect-environment", self.pin, ok=False)
         self.assertEqual(self.key.read_text(), SECRET + "\n")
+
+    def test_wake_set_replace_retry_and_cancel(self):
+        provider = Provider(self.setup_bundle())
+        first = "2090-01-02T03:04:05Z"
+        later = "2090-01-02T03:08:05.123Z"
+        renewal = {"at": ARMED["alarm"]["at"] - 1000, "state": "waiting-for-renewal"}
+        replaced = {**ARMED, "revision": 2, "wakeAt": later, "alarm": renewal}
+        cancelled = {**IDLE, "revision": 3, "state": "cancelled",
+                     "alarm": {"at": renewal["at"], "state": None}}
+        get = ("GET", WAKE)
+        activate = [("GET", f"/api/v1/sandboxes/{MACHINE}"), ("GET", "/api/v1/limits")]
+        with serve(provider) as port:
+            provider.wake_replies = [IDLE]
+            self.assertEqual(self.op("wake-status", port=port), {"ok": True, **IDLE})
+            self.assertEqual(provider.calls, [get])
+            for before, when, rev, replies, after in (
+                (IDLE, first, 0, [None, ARMED], ARMED),
+                (ARMED, first, 0, [ARMED], ARMED),
+                ({**ARMED, "alarm": {"at": None, "state": "missing"}}, first, 0, [ARMED], ARMED),
+                (ARMED, later, 1, [replaced], replaced),
+            ):
+                provider.calls.clear()
+                provider.wake_replies = [before, *replies]
+                result = self.op("wake-set", when, "--revision", rev, "--holds", self.holds, port=port)
+                self.assertEqual(result, {"ok": True, **after})
+                self.assertEqual(provider.calls, [get, *activate, ("PUT", WAKE)] + [get] * (len(replies) - 1))
+                self.assertEqual(provider.wake_writes.pop(), ("PUT", [f'"{rev}"'], "text/plain", when.encode()))
+
+            private(self.holds, MACHINE)
+            provider.calls.clear()
+            paused = {**cancelled, "paused": True, "alarm": IDLE["alarm"]}
+            provider.wake_replies = [replaced, None, cancelled, paused, paused]
+            for expected in (cancelled, paused):
+                result = self.op("wake-cancel", "--revision", 2, port=port)
+                self.assertEqual(result, {"ok": True, **expected})
+            self.assertEqual(provider.calls, [get, ("DELETE", WAKE), get, get, ("DELETE", WAKE)])
+            self.assertEqual(provider.wake_writes, [("DELETE", ['"2"'], None, b"")] * 2)
+
+    def test_wake_refusals(self):
+        provider = Provider(self.setup_bundle())
+        with serve(provider) as port:
+            def refuse(when=ARMED["wakeAt"], revision="0"):
+                return self.op("wake-set", when, "--holds", self.holds, "--revision", revision, port=port, ok=False)
+
+            for when in ("2020-01-01T00:00:00Z", "2090-02-29T00:00:00Z", "2090-01-01T24:00:00Z",
+                         "2090-01-01T00:00:00.1Z", "2090-01-01T00:00:00+00:00", ARMED["wakeAt"] + "\n"):
+                refuse(when)
+            for revision in ("-1", "01", "+1", "0.0", "1_0", "９", 2**53 - 1, 2**53):
+                refuse(revision=revision)
+            self.op("wake-cancel", port=port, ok=False)
+            self.op("wake-cancel", "--revision", 0, "--revision", 1, port=port, ok=False)
+            self.op("wake-set", ARMED["wakeAt"], "--revision", 0, port=port, ok=False)
+            self.assertEqual(provider.calls, [])
+            provider.wake_replies = [{**IDLE, "paused": True}, {**ARMED, "revision": 2}, IDLE, IDLE, IDLE]
+            refuse()
+            refuse()
+            private(self.holds, MACHINE)
+            refuse()
+            private(self.holds, "")
+            provider.machine["id"] = OTHER_ID
+            refuse()
+            provider.machine["id"] = MACHINE
+            provider.limits["nextStartDollars"] = 1
+            refuse()
+            self.assertEqual(provider.wake_replies, [])
+            self.assertEqual(provider.wake_writes, [])
+            self.assertTrue(all(method == "GET" for method, _ in provider.calls))
+
+    def test_wake_unconfirmed(self):
+        provider = Provider(self.setup_bundle())
+        with serve(provider) as port:
+            for replies in ([None, IDLE], [None, 503], [412], [409], [403], [503, {**ARMED, "revision": 2}],
+                            [{**ARMED, "revision": 2}], [{**ARMED, "paused": True}],
+                            [{**ARMED, "alarm": {"state": "missing", "at": None}}],
+                            [{**ARMED, "alarm": {"state": "unconfirmed", "at": 1}}],
+                            [None, {**ARMED, "wakeAt": "2090-01-02T03:04:06.000Z",
+                                    "alarm": {"state": "confirmed", "at": ARMED["alarm"]["at"] + 1000}}]):
+                provider.calls.clear()
+                provider.wake_replies = [IDLE, *replies]
+                self.op("wake-set", ARMED["wakeAt"], "--revision", 0, "--holds", self.holds, port=port, ok=False)
+                self.assertEqual([m for m, p in provider.calls if p == WAKE],
+                                 ["GET", "PUT"] + ["GET"] * (len(replies) - 1))
+            provider.wake_replies = [IDLE, None, ARMED]
+            self.op("wake-cancel", "--revision", 0, port=port, ok=False)
+            self.assertEqual(provider.calls[-3:], [("GET", WAKE), ("DELETE", WAKE), ("GET", WAKE)])
+
+    def test_wake_status_schema(self):
+        provider = Provider(self.setup_bundle())
+        with serve(provider) as port:
+            for view in ({**ARMED, "alarm": {"state": "missing", "at": None}},
+                         {**ARMED, "state": "observing", "phase": "starting",
+                          "observedAt": ARMED["alarm"]["at"] + 5,
+                          "alarm": {"state": "confirmed", "at": ARMED["alarm"]["at"] + 10000}},
+                         {**ARMED, "state": "missed", "alarm": IDLE["alarm"]},
+                         {**ARMED, "state": "unconfirmed", "alarm": IDLE["alarm"]},
+                         {**ARMED, "state": "disarmed", "paused": True, "alarm": IDLE["alarm"]},
+                         {**ARMED, "state": "done", "phase": "ready", "alarm": IDLE["alarm"],
+                          "observedAt": ARMED["alarm"]["at"] + 5}):
+                provider.wake_replies = [{**view, "alarm": {**view["alarm"], "extra": NOISE}}]
+                self.assertEqual(self.op("wake-status", port=port), {"ok": True, **view})
+            for patch in ({"revision": True}, {"revision": 2**53}, {"state": NOISE}, {"phase": [NOISE]},
+                          {"paused": 0}, {"wakeAt": NOISE}, {"observedAt": -1}, {"alarm": {}},
+                          {"alarm": {"state": "confirmed", "at": 1}}, {"alarm": {"state": NOISE, "at": True}},
+                          {"alarm": {"state": "waiting-for-renewal", "at": ARMED["alarm"]["at"]}}):
+                provider.wake_replies = [{**ARMED, **patch}]
+                self.op("wake-status", port=port, ok=False)
+            self.assertTrue(all(call == ("GET", WAKE) for call in provider.calls))
+            provider.failure = "redirect"
+            self.assertIn("307", self.op("wake-status", port=port, ok=False))
+
+    def test_wake_setup_boundaries(self):
+        provider = self.trial_setup()
+        with serve(provider) as self.endpoint:
+            def blocked():
+                provider.calls.clear()
+                for args in (("wake-status",), ("wake-cancel", "--revision", 0),
+                             ("wake-set", ARMED["wakeAt"], "--revision", 0, "--holds", self.holds)):
+                    self.op(*args, port=self.endpoint, ok=False)
+                self.assertEqual(provider.calls, [])
+
+            blocked()
+            self.issue()
+            blocked()
+            state = json.loads(self.journal.read_text())
+            del state["trialUntil"]
+            state["keys"]["BOAT_API_KEY"] = SECRET
+            state["rotation"] = {"result": "pending"}
+            private(self.journal, state)
+            blocked()
 
     def test_controls_readback_and_vetoes(self):
         provider = Provider(self.setup_bundle())

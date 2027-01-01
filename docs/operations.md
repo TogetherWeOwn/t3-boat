@@ -396,6 +396,13 @@ admissions. For maintenance, resolve live holds and in-flight work first.
 Pause can leave admitted requests and idle WebSockets alive. Fence the guest
 services and other writers for a backup or cutover.
 
+For an [automatic one-shot wake](../product/edge/README.md#one-shot-operator-wake),
+read `op wake-status` and use the reviewed revision with
+`op wake-set "$utc" --revision "$revision" --holds "$holds"` or
+`op wake-cancel --revision "$revision"`. Pause disarms a pending wake and
+unpause leaves it disarmed. Starting a stopped host requests a **15-minute
+TTL**. A running lease may expire sooner. Manage the job separately in T3.
+
 Before any manual Boat write, verify the personal wallet, exact labels,
 current included capacity and all holds. The deployed Worker has no access to
 the operator's local hold file or the labels in this runbook. Its own Boat

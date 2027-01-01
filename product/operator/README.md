@@ -21,8 +21,19 @@ control and under a single operator's control.
 | `boat-check running\|start\|archived\|activate --holds FILE` | Read-only checks of the pinned personal sandbox, exact labels, local hold list, stable state and applicable included capacity. |
 | `ready` | Checks the private runtime's authenticated readiness, pinned environment and stock version. |
 | `status`, `pause`, `unpause --holds FILE` | Use the Worker operator routes. A state change is requested once and a lost reply gets one readback. Status performs no Boat call. |
+| `wake-status`, `wake-cancel --revision N` | Read the one-shot wake or cancel it, even while paused or held. Neither contacts Boat. |
+| `wake-set UTC --revision N --holds FILE` | Create or replace the wake after the same checks as `boat-check activate`. Supply a future `YYYY-MM-DDTHH:mm:ssZ` or `YYYY-MM-DDTHH:mm:ss.sssZ`. |
 | `rotate-stage`, `rotate-finish` | Stage an ID-pinned secret set while archived, then adopt or cancel it after verifying the approved Cloudflare version. |
 | `export`, `verify-backup` | Run the committed Vault verifier on the independent copy. Export accepts its exact next receipt into `backup.json`. The real install's data path is `/srv/t3-boat/data`. |
+
+The [one-shot wake](../edge/README.md#one-shot-operator-wake) requires completed
+automatic setup and no pending rotation. Read `wake-status` and supply its
+`revision` explicitly. The CLI sends at most one write with that quoted
+`If-Match` and reads back once after a lost reply. Check `wake-status` before
+retrying with the original revision. Pause disarms a pending wake.
+
+Starting a stopped host requests a **15-minute TTL**. A running lease may
+expire sooner. Schedule, change and verify the job separately in stock T3.
 
 Boat provisioning and writes, Cloudflare changes, writer fencing, ciphertext
 transfer and restore are owner steps. The operator's local hold check cannot
