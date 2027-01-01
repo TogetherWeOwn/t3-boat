@@ -1,6 +1,8 @@
 # Live acceptance checklist
 
-Use this checklist on a disposable private installation with synthetic workspaces and files. Ask an independent reviewer to check the exact release candidate against the original observations. Local tests and a matching receipt bundle are evidence for their stated scope.
+Use this checklist on a disposable private installation with synthetic workspaces and files. Ask an independent reviewer to check the exact release candidate against the original observations. A matching receipt bundle covers only its stated scope.
+
+The [local bookmark drill](bookmark-trial.md) simulates Boat. The [scheduler drill](schedule-trial.md) restarts stock T3 itself and checks an overdue gate without a provider run. The [recovery drill](recovery-trial.md) confirms restoration of verified generations on one runner. None establishes a live deployment or client parity. The [fixed bookmark trial](../product/operator/TRIAL.md) can test pairing on a running host but cannot exercise cold wake.
 
 | Verifier scope | Minimum evidence |
 | --- | --- |
@@ -8,7 +10,7 @@ Use this checklist on a disposable private installation with synthetic workspace
 | `recovery` | One trial restoring onto a clean replacement from independent storage and proving a new write. |
 | `full` | Five complete paired trials. Each includes browser, power veto, session revocation, key rotation, physical Android on a direct route, unattended scheduling and independent recovery. |
 
-Full acceptance remains open. Stock Android direct wake, automatic stop and automatic synchronization with stock task deadlines are outside the shipped bookmark workflow. The edge has controls for admission and lease renewal. Check the available [edge controls](../product/edge/README.md#controls) and the [power contract](power-contract.md) before attempting a lifecycle trial. Record missing capabilities as blockers and use a narrower scope only when its own evidence is complete.
+Full acceptance remains open for this pre-release. Stock Android direct wake, automatic idle stop and automatic synchronization with stock task deadlines are outside the shipped bookmark workflow. The edge has controls for admission and lease renewal. Check the available [edge controls](../product/edge/README.md#controls) and the [power contract](power-contract.md) before attempting a lifecycle trial. Record missing capabilities as blockers and use a narrower scope only when its own evidence is complete.
 
 ## Preflight
 

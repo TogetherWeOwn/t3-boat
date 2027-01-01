@@ -1,9 +1,22 @@
 # Operate T3 Code on Boat
 
-This unofficial installation serves one owner's stock T3 Code 0.1.18 through
-one Cloudflare Worker and one dedicated personal Linux x86-64 Boat machine.
-Bookmark the single HTTPS origin. Use a reviewed checkout on a trusted Linux
-x86_64 operator machine.
+This unofficial pre-release runs one owner's stock T3 Code v0.1.18 and stores
+its data on a dedicated personal Linux x86-64 Boat machine. Bookmark the
+Cloudflare Worker's HTTPS origin. Sign in and pair once per browser profile,
+then return there to reopen a saved thread while both sessions remain valid.
+
+- **First try.** Follow the [fixed bookmark trial](../product/operator/TRIAL.md)
+  on an approved, already running host and an existing workers.dev subdomain.
+  Stop before Boat key creation. The Worker has no Boat control key, fallback,
+  wake, hold or renewal. Access lasts at most 30 minutes from issuance and
+  ends sooner if the lease expires. Pause is permanent. Clean up even after
+  failure. Automatic mode requires a fresh installation.
+- **Automatic wake.** Start at [step 1](#1-reserve-the-installation-and-prepare-the-release)
+  for production. The Worker uses a restricted Boat key to resume the machine
+  and extend eligible leases. Verify Keep Going is disabled **and** extra
+  starts are set to `fail`. Leaving the mode at `wallet` blocks both.
+
+Use a reviewed checkout on a trusted Linux x86_64 operator machine.
 
 - The [operator CLI](../product/operator/README.md) requires Python 3.9+.
   The steps below also use Bash, GNU core utilities, Git, curl, jq, the official
@@ -16,11 +29,19 @@ x86_64 operator machine.
 
 Production requires an active Cloudflare zone you control and a custom hostname
 free of conflicting DNS records and Workers routes. Keep operator files outside
-Git, shell tracing, shared terminals and logs. A Boat lease can expire during
-work. The app has no atomic stop-consent interface. [Runtime](../product/runtime/README.md)
+Git, shell tracing, shared terminals and logs. Quiet work can outlast the lease.
+Boat can archive at TTL expiry. There is no automatic idle stop or atomic
+stop consent. You can set a [one-shot UTC wake](../product/edge/README.md#one-shot-operator-wake)
+separately in automatic mode. It does not track stock task deadlines.
+
+[Runtime](../product/runtime/README.md)
 · [Edge](../product/edge/README.md) · [Vault](../product/vault/README.md)
 
 ### Optional disposable trial on workers.dev
+
+This procedure tests **automatic wake with a restricted Boat key** only.
+For the [fixed trial](../product/operator/TRIAL.md), reuse the account checks
+and origin assignments below, then follow that guide's steps instead.
 
 Use an existing owner-approved Cloudflare account on Workers Paid with an
 explicit owner-approved trial budget, or an eligible existing Free account.

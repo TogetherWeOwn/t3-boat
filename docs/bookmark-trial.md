@@ -1,5 +1,9 @@
 # Local bookmark trial
 
+This local drill tests automatic wake with a simulated Boat API. For a short
+visit to an already running Boat host without a Boat control key, use the
+[fixed bookmark trial](../product/operator/TRIAL.md).
+
 Run the opt-in browser integration from the checkout root on Linux x86-64.
 It requires Python 3.12+, Node.js 22+ with npm, stable Rust with Cargo and a
 native linker, Git, OpenSSL, and Chromium. Port 3773 on loopback must be free.
@@ -23,7 +27,10 @@ only that name to Miniflare's HTTPS listener. The generated test certificate
 is accepted for this run via its public-key pin. Miniflare runs the product
 Worker and its SQLite Durable Object on the lockfile's workerd. A simulated Boat
 API reports an archived sandbox, accepts one resume, and keeps reporting the
-same archived generation until both tabs are waiting. A private-port adapter
+same archived generation until both tabs are waiting. Once Boat reports the
+machine running, the private readiness check returns a transient 502.
+The browser retries automatically until the runtime is ready within the
+seven-minute startup window. A private-port adapter
 checks the synthetic Boat cookie and gateway runtime header and forwards real
 HTTP and WebSockets to the Rust runtime. The runtime has to find the original
 pinned stock identity after T3 restarts.
