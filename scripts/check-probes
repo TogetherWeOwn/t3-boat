@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+
+if [[ ${1:-} == --live || ${1:-} == --help ]]; then
+    exec python3 -EBs "$root/probes/stock/stock.py" "$@"
+fi
+
+if (( $# != 0 )); then
+    echo 'Usage: scripts/check-probes [--live [--archive FILE] [--version v0.1.18]]' >&2
+    exit 2
+fi
+
+shopt -s nullglob
+suites=("$root"/probes/*/test_offline.py)
+if (( ${#suites[@]} == 0 )); then
+    echo 'No offline probe suites discovered.' >&2
+    exit 1
+fi
+
+for suite in "${suites[@]}"; do
+    printf 'Offline probe %s\n' "${suite#"$root"/}"
+    python3 -EBs "$suite"
+done

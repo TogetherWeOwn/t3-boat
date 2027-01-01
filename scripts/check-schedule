@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+ulimit -c 0
+exec python3 -IB "$(dirname -- "$0")/../probes/schedule/check.py" "$@"

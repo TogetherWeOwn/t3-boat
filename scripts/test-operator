@@ -1,0 +1,1198 @@
+#!/usr/bin/env python3
+"""Exercise the CLI through subprocesses with temporary state and loopback fixtures."""
+
+from contextlib import contextmanager
+import datetime as dt
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from urllib.parse import parse_qs
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "product/operator/t3-boat-op"
+ENV_ID = "d1f6cf34-7197-465a-9331-8d9673806cb5"
+OTHER_ID = "11111111-2222-3333-4444-555555555555"
+ORIGIN = "https://t3.example.test"
+DISPOSABLE = "https://t3-fixture.owner-test.workers.dev"
+BOAT = "https://synthetic-8787.on.boat.dev"
+MACHINE = "bx_23456789"
+SECRET = "boat_synthetic_fixture_only"
+PORT_TOKEN = "private-fixture-port"
+NOISE = "synthetic-private-upstream-diagnostic"
+WAKE = "/_t3/operator/wake"
+IDLE = {"revision": 0, "wakeAt": None, "state": "idle", "paused": False,
+        "phase": None, "observedAt": None, "alarm": {"state": None, "at": None}}
+ARMED = {**IDLE, "revision": 1, "wakeAt": "2090-01-02T03:04:05.000Z", "state": "armed",
+         "alarm": {"state": "confirmed", "at": 3787009445000}}
+
+# Map the socket destination and protocol and optionally freeze the trial clock.
+# Production URL construction, urllib, refusal of redirects and response parsing run unchanged.
+LOOPBACK = """
+import datetime
+import os
+import runpy
+import sys
+import urllib.parse
+import urllib.request
+from urllib.request import Request
+if "TEST_TRIAL_NOW" in os.environ:
+    class Frozen(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat(os.environ["TEST_TRIAL_NOW"]).astimezone(tz)
+    datetime.datetime = Frozen
+port, script, *args = sys.argv[1:]
+def local(url, *args, **kwargs):
+    parsed = urllib.parse.urlsplit(url)
+    assert parsed.scheme == "https"
+    if parsed.path.startswith("/api/v1/"):
+        assert parsed.netloc == "boat.dev"
+    elif parsed.path == "/_t3/ready":
+        assert parsed.netloc == "synthetic-8787.on.boat.dev"
+    else:
+        assert parsed.netloc in ("t3.example.test", "t3-fixture.owner-test.workers.dev")
+    local_url = parsed._replace(scheme="http", netloc="127.0.0.1:" + port).geturl()
+    return Request(local_url, *args, **kwargs)
+urllib.request.Request = local
+sys.argv = [script, *args]
+runpy.run_path(script, run_name="__main__")
+"""
+
+
+def private(path, content):
+    path.write_text(content if isinstance(content, str) else json.dumps(content))
+    path.chmod(0o600)
+    return path
+
+
+def utc(seconds):
+    return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=seconds)).isoformat()
+
+
+def trial_deadline(journal):
+    until = json.loads(journal.read_text())["trialUntil"]
+    return round(dt.datetime.fromisoformat(until.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+class Provider:
+    def __init__(self, keys):
+        self.keys = keys
+        self.boat_keys = {keys["BOAT_API_KEY"]} if "BOAT_API_KEY" in keys else set()
+        self.calls = []
+        self.wake_replies = []
+        self.wake_writes = []
+        self.failure = None
+        self.status_patch = {}
+        self.trial_deadline = None
+        self.machine = {
+            "id": MACHINE, "state": "archived", "type": "small", "team": None, "access": "owner",
+            "subdomain": "synthetic", "snapshotAvailable": True, "stoppedAt": utc(-600),
+            "billingMultiplier": 0.5,
+            "labels": {"project": "t3-boat", "task": "personal-t3", "t3-incarnation": "t3-fixture"},
+        }
+        self.machine_response = {"ok": True, "sandbox": self.machine}
+        self.limits = {
+            "ok": True, "canStart": True, "activeSandboxes": 0, "maxActiveSandboxes": 2,
+            "nextStartDollars": 0, "keepGoing": {"enabled": False, "mode": "fail"},
+            "starts": {window: {"remaining": 3} for window in ("minute", "hour", "day")},
+            "planIncluded": {"vmHoursRemaining": 2, "periodEnd": utc(86400)},
+        }
+        self.paused = False
+        self.ready_id = ENV_ID
+
+    def status(self):
+        if self.trial_deadline is not None:
+            remaining = self.trial_deadline - time.time_ns() // 1_000_000
+            return {
+                "mode": "trial", "paused": self.paused, "expiresAt": self.trial_deadline,
+                "phase": "expired" if remaining <= 0 else "paused" if self.paused else "active",
+                "ttlSeconds": max(0, remaining // 1000), **self.status_patch,
+            }
+        return {
+            "phase": "unknown", "paused": self.paused, "observedAt": None, "expiresAt": None,
+            "ttlSeconds": None, "renewal": "idle", "holdUntil": 0, "activityUntil": 0, "autoUntil": 0,
+            "resume": None, "ignoredExtra": NOISE, **self.status_patch,
+        }
+
+
+@contextmanager
+def serve(provider):
+    unidentified = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def respond(self, code, body=None, headers=None):
+            data = json.dumps(body).encode() if body is not None else b""
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Type", "application/json")
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def route(self):
+            provider.calls.append((self.command, self.path))
+            if self.headers.get_all("User-Agent") != ["t3-boat-op/0.1"]:
+                unidentified.append(self.path)
+            auth = self.headers.get("Authorization")
+            if self.path.startswith("/api/v1/"):
+                if auth is None or auth.removeprefix("Bearer ") not in provider.boat_keys:
+                    return self.respond(401, {"detail": NOISE})
+                if self.path == f"/api/v1/sandboxes/{MACHINE}":
+                    return self.respond(200, provider.machine_response)
+                if self.path == "/api/v1/limits":
+                    return self.respond(200, provider.limits)
+            if self.path == "/_t3/ready":
+                if self.headers.get("Cookie") != "_port_auth=" + PORT_TOKEN or self.headers.get(
+                        "X-T3-Boat-Runtime") != provider.keys["RUNTIME_TOKEN"]:
+                    return self.respond(401, {"detail": NOISE})
+                return self.respond(200, {"ok": True, "environmentId": provider.ready_id, "version": "0.1.18"})
+            if self.path == "/_t3/login":
+                data = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                if provider.failure == "login-forbidden":
+                    return self.respond(403, {"detail": NOISE})
+                if self.headers.get("Origin") == ORIGIN and parse_qs(data).get("key") == [provider.keys["OWNER_KEY"]]:
+                    return self.respond(303, headers={"Location": "/", "Set-Cookie": "__Host-t3-boat=synthetic"})
+                return self.respond(401)
+            if self.path.startswith("/_t3/operator/"):
+                if auth != "Bearer " + provider.keys["OPERATOR_KEY"]:
+                    return self.respond(401, {"detail": NOISE})
+                action = self.path.rsplit("/", 1)[-1]
+                if provider.failure == "redirect":
+                    return self.respond(307, headers={"Location": "http://127.0.0.1:1/leak"})
+                if self.path == WAKE:
+                    if self.command != "GET":
+                        provider.wake_writes.append((self.command, self.headers.get_all("If-Match"),
+                                                     self.headers.get("Content-Type"),
+                                                     self.rfile.read(int(self.headers.get("Content-Length", 0)))))
+                    if not provider.wake_replies:
+                        return self.respond(500)
+                    reply = provider.wake_replies.pop(0)
+                    if reply is None:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        return
+                    if isinstance(reply, int):
+                        return self.respond(reply, {"error": NOISE})
+                    return self.respond(200, {**reply, "extra": NOISE})
+                if action == "status" and self.command == "GET":
+                    if provider.failure == "status-forbidden":
+                        return self.respond(403, {"detail": NOISE})
+                    return self.respond(200, provider.status())
+                if action in ("pause", "unpause") and self.command == "POST":
+                    if provider.failure != "lost-before":
+                        provider.paused = action == "pause"
+                    if provider.failure in ("lost-after", "lost-before"):
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        return
+                    return self.respond(200, provider.status())
+            return self.respond(404, {"detail": NOISE})
+
+        do_GET = route
+        do_POST = route
+        do_PUT = route
+        do_DELETE = route
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield str(server.server_port)
+            assert not unidentified, f"missing or incorrect operator User-Agent on {unidentified}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+class OperatorTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="t3-operator-test-")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.state = self.root / "state"
+        self.pin = private(self.root / "observed-id", ENV_ID + "\n")
+        self.key = private(self.root / "boat-key", SECRET + "\n")
+        self.holds = private(self.root / "holds", "# none\n")
+        self.port_receipt = {
+            "sandboxId": MACHINE, "port": 8787, "access": "private", "isProtected": True, "localhost": True,
+            "url": BOAT + "?_token=" + PORT_TOKEN,
+        }
+        self.port = private(self.root / "port", self.port_receipt)
+        self.coordinates = self.init_args()
+        self.cli_env = None
+
+    def init_args(self, origin=ORIGIN, label=None, account="a" * 32):
+        args = ["--origin", origin, "--machine", MACHINE, "--size", "small",
+                "--subdomain", "synthetic", "--worker", "t3-fixture", "--account", account]
+        if label is not None:
+            args.extend(["--disposable-workers-dev", label])
+        return args
+
+    def op(self, *args, ok=True, port=None):
+        command = [str(CLI)] if port is None else [sys.executable, "-B", "-c", LOOPBACK, port, str(CLI)]
+        result = subprocess.run([*command, "--state", str(self.state), *map(str, args)],
+                                cwd=self.root, env=self.cli_env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0 if ok else 1, (args[0], result.stderr))
+        for value in (SECRET, PORT_TOKEN, NOISE, MACHINE, ENV_ID, OTHER_ID, BOAT, DISPOSABLE):
+            self.assertNotIn(value, result.stdout + result.stderr)
+        for name in ("secrets.json", "secrets-next.json"):
+            path = self.state / name
+            if path.is_file():
+                for value in json.loads(path.read_text()).values():
+                    self.assertNotIn(value, result.stdout + result.stderr)
+        runtime = self.state / "runtime.json"
+        if runtime.is_file() and not runtime.is_symlink():
+            self.assertNotIn(json.loads(runtime.read_text())["runtimeToken"], result.stdout + result.stderr)
+        if ok:
+            self.assertEqual(result.stderr, "")
+            data = json.loads(result.stdout)
+            self.assertIs(data["ok"], True)
+            return data
+        self.assertEqual(result.stdout, "")
+        self.assertTrue(result.stderr.startswith("t3-boat-op: "))
+        return result.stderr
+
+    def setup_bundle(self, origin=ORIGIN, label=None):
+        self.op("init", *self.init_args(origin, label))
+        self.op("pin", self.pin)
+        self.op("boat-key", self.key)
+        self.op("port-import", self.port)
+        self.op("bundle")
+        return json.loads((self.state / "secrets.json").read_text())
+
+    def trial_setup(self):
+        self.op("init", *self.init_args(DISPOSABLE, "owner-test"))
+        self.op("pin", self.pin)
+        self.op("port-import", self.port)
+        self.journal = self.state / "installation.json"
+        provider = Provider(json.loads(self.journal.read_text())["keys"])
+        provider.machine.update(state="idle", archiveAfter=utc(900), snapshots=True, snapshotAvailable=False,
+                                health="ok", healthReason=None, degradedSince=None, stoppedAt=None)
+        del provider.limits["ok"]
+        provider.limits.update(canStart=False, nextStartDollars=1)
+        self.info = {"sandbox": provider.machine}
+        self.limits = provider.limits
+        self.cli_calls = self.root / "cli-calls"
+        # No inherited credentials, real Boat CLI or network destinations.
+        self.cli_env = {"PATH": str(self.root), "HOME": str(self.root)}
+        fixture = private(self.root / "boat", f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open("cli-calls", "a") as log:
+    print(json.dumps(args), file=log)
+print("{NOISE}", file=sys.stderr)
+assert args[:3] == ["--org", "personal", "--no-update"]
+assert args[3:] in (["info", "{MACHINE}", "--json"], ["limits", "--all", "--json"])
+print(Path(args[3]).read_text())
+if Path("fail-" + args[3]).exists():
+    sys.exit(1)
+""")
+        fixture.chmod(0o700)
+        return provider
+
+    def issue(self, ok=True, holds=None):
+        private(self.root / "info", self.info)
+        private(self.root / "limits", self.limits)
+        return self.op("trial-bundle", "--holds", holds or self.holds, port=self.endpoint, ok=ok)
+
+    def test_documented_boat_info(self):
+        # Exercise the actual Bash chain and jq filter, with no Boat or setup writes.
+        guide = (ROOT / "docs/operations.md").read_text()
+        start = guide.index('"${boat_cli[@]}" info "$machine" --json')
+        recipe = guide[start:guide.index("\n```", start)]
+        shell = """
+boat_cli=(fixture)
+status=$1
+fixture() { cat; return "$status"; }
+op() { echo "$1"; }
+machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
+""" + recipe
+        sandbox = Provider({"BOAT_API_KEY": SECRET}).machine
+        info = {"sandbox": sandbox}
+
+        def check(data, ok=False, status=0):
+            result = subprocess.run(["bash", "-c", shell, "test", str(status)], cwd=self.root,
+                                    input=data, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+            self.assertEqual(result.stdout, "init\ndry-run\n" if ok else "")
+
+        for wrapper in ({}, {"ok": True}, {"type": "sandbox.info"}, {"ok": True, "type": "sandbox.info"}):
+            with self.subTest(wrapper=wrapper):
+                check(json.dumps({**info, **wrapper}), ok=True)
+                check(json.dumps({**info, **wrapper}), status=1)
+        good = json.dumps(info)
+        for data in ("", "{", "{}", "null", "[]", good + "\nnull", good + "\n" + good):
+            check(data)
+        for value in (False, None, 1, "true", [], {}):
+            check(json.dumps({**info, "ok": value, "type": "sandbox.info"}))
+        for value in ("limits.info", None, True, 1, [], {}):
+            check(json.dumps({**info, "ok": True, "type": value}))
+        check(json.dumps({"ok": True, "type": "sandbox.info"}))
+        for patch in ({"error": NOISE}, {"ok": True, "error": NOISE},
+                      {"ok": True, "type": "sandbox.info", "extra": None}, {"sandbox": None}):
+            check(json.dumps({**info, **patch}))
+        check(json.dumps({"sandbox": {k: v for k, v in sandbox.items() if k != "team"}}))
+        for patch in ({"team": "other"}, {"access": "member"}, {"id": OTHER_ID}, {"type": "default"},
+                      {"subdomain": "other"}, {"labels": {}}, {"labels": {**sandbox["labels"], "extra": "x"}}):
+            check(json.dumps({"sandbox": {**sandbox, **patch}}))
+
+    def test_rest_still_requires_success(self):
+        provider = Provider(self.setup_bundle())
+        with serve(provider) as port:
+            del provider.machine_response["ok"]
+            self.op("boat-check", "start", "--holds", self.holds, port=port, ok=False)
+            provider.machine_response["type"] = "sandbox.info"
+            self.op("boat-check", "start", "--holds", self.holds, port=port, ok=False)
+            del provider.machine_response["type"]
+            provider.machine_response["ok"] = True
+            del provider.limits["ok"]
+            self.op("boat-check", "start", "--holds", self.holds, port=port, ok=False)
+            provider.limits["ok"] = True
+            provider.limits["keepGoing"]["mode"] = "wallet"
+            provider.machine.update(state="running", archiveAfter=utc(900))
+            self.op("boat-check", "running", "--holds", self.holds, port=port, ok=False)
+            machine = ("GET", f"/api/v1/sandboxes/{MACHINE}")
+            self.assertEqual(provider.calls, [machine] * 2 + [machine, ("GET", "/api/v1/limits")] * 2)
+            # The automatic REST contract does not require the trial CLI's snapshots or health fields.
+            provider.limits["keepGoing"]["mode"] = "fail"
+            self.assertEqual(self.op("boat-check", "running", "--holds", self.holds, port=port)["machine"], "running")
+
+    def test_port_import_formats_and_retry(self):
+        url = self.port_receipt["url"]
+        self.op("init", *self.coordinates)
+        self.op("pin", self.pin)
+        self.op("boat-key", self.key)
+        journal = self.state / "installation.json"
+        self.op("port-import", private(self.port, {**self.port_receipt, "url": url + "&_generation=1"}))
+        pinned = journal.read_bytes()
+        for suffix in ("&_generation=1", "", "&_generation=0", "&_generation=12"):
+            self.op("port-import", private(self.port, {**self.port_receipt, "url": url + suffix}))
+            self.assertEqual(journal.read_bytes(), pinned)
+        self.op("bundle")
+        keys = json.loads((self.state / "secrets.json").read_text())
+        self.assertEqual(keys["BOAT_PORT_AUTH"], PORT_TOKEN)
+        with serve(Provider(keys)) as port:
+            self.op("ready", port=port)
+        self.op("port-import", private(self.port, {**self.port_receipt, "url": url + "changed"}), ok=False)
+        self.assertEqual(journal.read_bytes(), pinned)
+
+    def test_port_import_boat_1_0_211(self):
+        self.op("init", *self.coordinates)
+        token = "a" * 64
+        receipt = {**self.port_receipt, "title": None, "url": BOAT + "?_token=" + token + "&_generation=1"}
+        self.op("port-import", private(self.port, receipt))
+        journal = self.state / "installation.json"
+        pinned = journal.read_bytes()
+        self.assertEqual(json.loads(pinned)["keys"]["BOAT_PORT_AUTH"], token)
+        for title in (NOISE, "", None):
+            self.op("port-import", private(self.port, {**receipt, "title": title}))
+            self.assertEqual(journal.read_bytes(), pinned)
+
+        invalid = [{**receipt, "title": value} for value in (False, 0, [], {})]
+        invalid.append({**receipt, "extra": NOISE})
+        invalid.append(json.dumps(receipt)[:-1] + ', "title": null}')
+        for field in self.port_receipt:
+            invalid.append({k: v for k, v in receipt.items() if k != field})
+        for bad in invalid:
+            self.op("port-import", private(self.port, bad), ok=False)
+            self.assertEqual(journal.read_bytes(), pinned)
+
+    def test_port_import_encoded_token(self):
+        self.op("init", *self.coordinates)
+        url = self.port_receipt["url"] + "%2B%2F%3D"
+        for suffix in ("", "&_generation=1"):
+            self.op("port-import", private(self.port, {**self.port_receipt, "url": url + suffix}))
+        state = json.loads((self.state / "installation.json").read_text())
+        self.assertEqual(state["keys"]["BOAT_PORT_AUTH"], PORT_TOKEN + "+/=")
+
+    def test_port_import_rejections(self):
+        self.op("init", *self.coordinates)
+        journal = self.state / "installation.json"
+        before = journal.read_bytes()
+
+        def reject(**patch):
+            self.op("port-import", private(self.port, {**self.port_receipt, **patch}), ok=False)
+            self.assertEqual(journal.read_bytes(), before)
+
+        for patch in ({"sandboxId": OTHER_ID}, {"port": "8787"}, {"port": 8787.0}, {"port": 3773},
+                      {"access": "public"}, {"isProtected": 1}, {"localhost": False}, {"extra": NOISE}):
+            reject(**patch)
+        duplicate = json.dumps(self.port_receipt)[:-1] + ', "localhost": true}'
+        self.op("port-import", private(self.port, duplicate), ok=False)
+        for origin in (BOAT.replace("https:", "http:"), BOAT.upper(), BOAT + ":443", BOAT + "/",
+                       BOAT.replace("://", "://user@"), BOAT + ".test", BOAT + "@example.test"):
+            reject(url=origin + "?_token=" + PORT_TOKEN + "&_generation=1")
+        for query in ("", "_token=", "_token=&_generation=1", "_generation=1&_token=x", "_token=x+y",
+                      "_token=%", "_token=%GG", "_token=%FF", "_token=%41", "_token=%0a", "_token=%3B"):
+            reject(url=BOAT + "?" + query)
+        for suffix in ("&", "&&_generation=1", "&extra=x", "&_token=x", "#", "#fragment", "?_generation=1",
+                       ";_generation=1", "%26_generation%3D1", "%2526", "%23", "%3F", "\n",
+                       "&_generation=1&_generation=1", "&_generation=1&_token=x", "&_generation=1&x=2"):
+            reject(url=self.port_receipt["url"] + suffix)
+        for value in ("", "01", "00", "+1", "-1", "1.0", "1e2", "１", "%31", "1#", "1 ", "1\n"):
+            reject(url=self.port_receipt["url"] + "&_generation=" + value)
+
+    def test_disposable_origin_rejections(self):
+        for origin in (DISPOSABLE, "https://workers.dev", "https://owner-test.workers.dev"):
+            self.op("init", *self.init_args(origin), ok=False)
+        for origin in (ORIGIN, DISPOSABLE.replace("https:", "http:"),
+                       DISPOSABLE.replace("t3-fixture", "preview-t3-fixture"),
+                       DISPOSABLE.replace("owner-test", "other"), DISPOSABLE.upper(),
+                       DISPOSABLE.replace("://", "://user@"), DISPOSABLE.replace("://", "://extra."),
+                       *(DISPOSABLE + suffix for suffix in (".", ":443", "/", "?q", "#f", ".example.test", "\n"))):
+            self.op("init", *self.init_args(origin, "owner-test"), ok=False)
+        for label in ("", "a.b", "-bad", "bad-", "a_b", "A", "é", "a" * 64):
+            self.op("init", *self.init_args(f"https://t3-fixture.{label}.workers.dev", label), ok=False)
+        self.assertEqual(list(self.state.iterdir()), [self.state / ".lock"])
+
+    def test_disposable_retry_and_pins(self):
+        keys = self.setup_bundle(DISPOSABLE, "owner-test")
+        config = self.state / "edge/wrangler.toml"
+        journal = self.state / "installation.json"
+        runtime = self.state / "runtime.json"
+        self.assertEqual(json.loads(runtime.read_text())["publicOrigin"], DISPOSABLE)
+        self.assertEqual(len(keys), 6)
+        self.assertNotIn("BOAT_TRIAL_UNTIL", config.read_text())
+        lines = config.read_text().splitlines()
+        for line in ('name = "t3-fixture"', 'account_id = "' + "a" * 32 + '"',
+                     'PUBLIC_ORIGIN = "' + DISPOSABLE + '"', "workers_dev = true", "preview_urls = false"):
+            self.assertIn(line, lines)
+        before = {p: p.read_bytes() for p in (journal, runtime, config, self.state / "secrets.json")}
+        self.assertEqual(self.setup_bundle(DISPOSABLE, "owner-test"), keys)
+        self.op("init", *self.coordinates, ok=False)
+        self.op("init", *self.init_args(DISPOSABLE, "owner-test", "b" * 32), ok=False)
+        self.op("init", *self.init_args(DISPOSABLE.replace("owner-test", "other"), "other"), ok=False)
+        self.assertTrue(all(p.read_bytes() == data for p, data in before.items()))
+        state = json.loads(journal.read_text())
+        state["identity"]["PUBLIC_ORIGIN"] = DISPOSABLE.replace("owner-test", "other")
+        private(journal, state)
+        self.op("dry-run", ok=False)
+
+    def test_trial_requires_positive_machine_evidence(self):
+        provider = self.trial_setup()
+        machine = provider.machine
+        before = {p: p.read_bytes() for p in self.state.iterdir()}
+        bad = [{k: v for k, v in machine.items() if k != field} for field in ("snapshots", "health")]
+        for patch in ({"snapshots": False, "snapshotAvailable": True}, {"snapshots": None},
+                      {"snapshots": 1}, {"snapshots": "true"}, {"snapshots": "unknown"}, {"snapshots": {}},
+                      {"health": "degraded"}, {"health": "unknown"}, {"health": "OK"}, {"health": None},
+                      {"health": True}, {"health": ["ok"]}, {"healthReason": NOISE},
+                      {"healthCode": "tunnel_blocked"}, {"degradedSince": utc(-30)},
+                      {"error": NOISE}, {"stop": {"status": "failed"}}, {"stoppedAt": utc(-60)}):
+            bad.append({**machine, **patch})
+        with serve(provider) as self.endpoint:
+            for sandbox in bad:
+                self.info = {"sandbox": sandbox}
+                diagnostic = self.issue(ok=False)
+                self.assertFalse(any(value in diagnostic for value in provider.keys.values()))
+                self.assertEqual(set(self.state.iterdir()), set(before))
+                self.assertTrue(all(path.read_bytes() == data for path, data in before.items()))
+            info = ["--org", "personal", "--no-update", "info", MACHINE, "--json"]
+            self.assertEqual([json.loads(line) for line in self.cli_calls.read_text().splitlines()],
+                             [info] * len(bad))
+            self.assertEqual(provider.calls, [])
+            self.info = {"sandbox": machine}
+            self.assertEqual(self.issue(), {"ok": True})
+            self.assertEqual(provider.calls, [("GET", "/_t3/ready")])
+            self.assertEqual(json.loads((self.state / "secrets.json").read_text()), provider.keys)
+
+    def test_trial_bundle_and_retry(self):
+        provider = self.trial_setup()
+        provider.limits["keepGoing"]["mode"] = "wallet"
+        expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=720)
+        provider.machine["archiveAfter"] = expiry.astimezone(dt.timezone(dt.timedelta(hours=1))).isoformat()
+        deadline = expiry.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        with serve(provider) as self.endpoint:
+            self.assertEqual(self.issue(), {"ok": True})
+            config = self.state / "edge/wrangler.toml"
+            secrets = self.state / "secrets.json"
+            self.assertEqual(set(provider.keys), {"OWNER_KEY", "OPERATOR_KEY", "SESSION_KEY",
+                                                  "RUNTIME_TOKEN", "BOAT_PORT_AUTH"})
+            self.assertEqual(json.loads(secrets.read_text()), provider.keys)
+            lines = config.read_text().splitlines()
+            for line in ('name = "t3-fixture"', 'account_id = "' + "a" * 32 + '"',
+                         'new_sqlite_classes = ["Installation"]', 'name = "INSTALLATION"',
+                         "workers_dev = true", "preview_urls = false",
+                         f'PUBLIC_ORIGIN = "{DISPOSABLE}"', f'BOAT_ORIGIN = "{BOAT}"',
+                         f'BOAT_MACHINE_ID = "{MACHINE}"', 'BOAT_MACHINE_SIZE = "small"',
+                         f'ENVIRONMENT_ID = "{ENV_ID}"', f'BOAT_TRIAL_UNTIL = "{deadline}"'):
+                self.assertIn(line, lines)
+            self.assertNotIn("BOAT_API_KEY", config.read_text())
+            before = {p: p.read_bytes() for p in (self.journal, config, secrets, self.holds)}
+            self.info["ok"] = self.limits["ok"] = True
+            provider.machine.update(archiveAfter=utc(1500), state="running")
+            self.issue()
+            self.assertEqual(provider.calls, [("GET", "/_t3/ready")] * 2)
+            prefix = ["--org", "personal", "--no-update"]
+            self.assertEqual([json.loads(line) for line in self.cli_calls.read_text().splitlines()],
+                             [prefix + ["info", MACHINE, "--json"], prefix + ["limits", "--all", "--json"]] * 2)
+            provider.machine["health"] = "degraded"
+            self.issue(ok=False)
+            self.assertEqual(provider.calls, [("GET", "/_t3/ready")] * 2)
+            provider.machine.update(health="ok", archiveAfter=utc(120))
+            self.issue(ok=False)
+            self.assertTrue(all(p.read_bytes() == data for p, data in before.items()))
+
+    def test_trial_interrupted_publication_and_expiry(self):
+        provider = self.trial_setup()
+        with serve(provider) as self.endpoint:
+            # Fail the private owner-key check between staging the Worker and writing secrets.
+            owner = self.state / "owner-key"
+            owner.chmod(0o400)
+            self.issue(ok=False)
+            config = self.state / "edge/wrangler.toml"
+            secrets = self.state / "secrets.json"
+            original = config.read_bytes()
+            self.assertFalse(secrets.exists())
+            owner.chmod(0o600)
+            provider.machine["archiveAfter"] = utc(2400)
+            provider.ready_id = OTHER_ID
+            self.issue(ok=False)
+            self.assertFalse(secrets.exists())
+            provider.ready_id = ENV_ID
+            self.issue()
+            self.assertEqual(config.read_bytes(), original)
+            self.assertEqual(json.loads(secrets.read_text()), provider.keys)
+            state = json.loads(self.journal.read_text())
+            state["trialUntil"] = "2001-01-01T00:00:00.000Z"
+            private(self.journal, state)
+            (self.state / "edge").rename(self.root / "previous")
+            secrets.unlink()
+            self.issue(ok=False)
+            self.assertFalse(config.exists())
+            self.assertFalse(secrets.exists())
+            self.assertEqual(json.loads(self.journal.read_text()), state)
+
+    def test_trial_capacity_and_cap(self):
+        provider = self.trial_setup()
+        provider.machine.update(state="ready", archiveAfter=utc(3600))
+        with serve(provider) as self.endpoint:
+            for patch in ({"subscriptionRemainingSeconds": 2500},
+                          {"planIncluded": {"vmHoursRemaining": 0.8, "periodEnd": utc(7200)}},
+                          {"planIncluded": {"vmHoursRemaining": 2, "periodEnd": utc(2500)}}):
+                self.limits = {**provider.limits, **patch}
+                self.issue(ok=False)
+            self.assertEqual(provider.calls, [])
+            self.limits = provider.limits
+            start = dt.datetime.now(dt.timezone.utc).replace(microsecond=123999)
+            self.cli_env["TEST_TRIAL_NOW"] = start.isoformat()
+            self.issue()
+            config = (self.state / "edge/wrangler.toml").read_text()
+            line, = [line for line in config.splitlines() if line.startswith("BOAT_TRIAL_UNTIL")]
+            value = json.loads(line.split(" = ")[1])
+            self.assertRegex(value, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+            until = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            self.assertEqual(until, (start + dt.timedelta(minutes=30)).replace(microsecond=123000))
+            self.cli_env["TEST_TRIAL_NOW"] = (until - dt.timedelta(milliseconds=1)).isoformat()
+            self.issue()
+            self.assertEqual(json.loads(self.journal.read_text())["trialUntil"], value)
+            calls = self.cli_calls.read_bytes()
+            self.cli_env["TEST_TRIAL_NOW"] = until.isoformat()
+            self.issue(ok=False)
+            self.assertEqual(self.cli_calls.read_bytes(), calls)
+            self.assertEqual(provider.calls, [("GET", "/_t3/ready")] * 2)
+
+    def test_trial_vetoes_before_issuance(self):
+        provider = self.trial_setup()
+        before = self.journal.read_bytes()
+        with serve(provider) as self.endpoint:
+            self.issue(ok=False, holds="holds")
+            self.issue(ok=False, holds=self.root / "missing")
+            for data in ("bad id", MACHINE + " # held"):
+                private(self.holds, data)
+                self.issue(ok=False)
+                self.assertEqual(self.holds.read_text(), data)
+            private(self.holds, "")
+            self.assertFalse(self.cli_calls.exists())
+            for command in ("info", "limits"):
+                failure = private(self.root / ("fail-" + command), "")
+                self.issue(ok=False)
+                failure.unlink()
+                original = getattr(self, command)
+                for bad in ("{", json.dumps(original) * 2, {}, [], {**original, "ok": 1},
+                            {**original, "type": "error"}, {**original, "success": False},
+                            {**original, "ok": False}, {**original, "ok": None},
+                            {**original, "error": NOISE, "ok": True}):
+                    setattr(self, command, bad)
+                    self.issue(ok=False)
+                setattr(self, command, original)
+            machine = provider.machine
+            for field in ("team", "access", "labels", "snapshotAvailable", "archiveAfter", "id"):
+                self.info = {"sandbox": {k: v for k, v in machine.items() if k != field}}
+                self.issue(ok=False)
+            for patch in ({"id": OTHER_ID}, {"team": {}}, {"teamId": NOISE}, {"access": "member"},
+                          {"type": "default"}, {"subdomain": "other"}, {"visibility": "shared"},
+                          {"labels": {**machine["labels"], "extra": NOISE}}, {"billingMultiplier": True},
+                          {"snapshots": False}, {"snapshotAvailable": 1}, {"dataExpiredAt": utc(-600)},
+                          {"stop": {"status": "pending"}}, {"state": "archived"}, {"state": "unknown"},
+                          {"archiveAfter": None}, {"archiveAfter": "unknown"}, {"archiveAfter": utc(-1)}):
+                self.info = {"sandbox": {**machine, **patch}}
+                self.issue(ok=False)
+            self.info = {"sandbox": machine}
+            for patch in ({"teamId": NOISE}, {"linearSeats": 1}, {"nextSeat": {}},
+                          {"keepGoing": {"enabled": False}}, {"keepGoing": {"mode": "wallet"}},
+                          {"keepGoing": {"enabled": False, "mode": "invoice"}},
+                          {"keepGoing": {"enabled": 0, "mode": "fail"}},
+                          {"keepGoing": {"enabled": True, "mode": "wallet"}}, {"planIncluded": None}):
+                self.limits = {**provider.limits, **patch}
+                self.issue(ok=False)
+            self.limits = provider.limits
+            self.assertEqual(provider.calls, [])
+            provider.ready_id = OTHER_ID
+            self.issue(ok=False)
+            provider.ready_id = ENV_ID
+            provider.keys["RUNTIME_TOKEN"] = NOISE
+            self.issue(ok=False)
+            self.assertEqual(provider.calls, [("GET", "/_t3/ready")] * 2)
+            self.assertFalse((self.state / "edge").exists())
+            self.assertFalse((self.state / "secrets.json").exists())
+            self.assertEqual(self.journal.read_bytes(), before)
+            provider.keys["RUNTIME_TOKEN"] = json.loads(before)["keys"]["RUNTIME_TOKEN"]
+            self.issue()
+
+    def test_trial_mode_boundary(self):
+        provider = self.trial_setup()
+        with serve(provider) as self.endpoint:
+            def op(*args, ok=False):
+                return self.op(*args, ok=ok, port=self.endpoint)
+
+            op("status")
+            op("pause")
+            op("bundle")
+            self.assertEqual(provider.calls, [])
+            self.issue()
+            before = self.journal.read_bytes()
+            op("boat-key", self.key)
+            op("bundle")
+            op("boat-check", "running", "--holds", self.holds)
+            op("unpause", "--holds", self.holds)
+            op("rotate-stage", "--id", "r", "--holds", self.holds, "--boat-key-file", self.key)
+            op("rotate-finish", "--id", "r", "--holds", self.holds)
+            self.assertEqual(provider.calls, [("GET", "/_t3/ready")])
+            self.assertEqual(self.journal.read_bytes(), before)
+            provider.trial_deadline = trial_deadline(self.journal)
+            for command, phase in (("status", "active"), ("pause", "paused"), ("pause", "paused")):
+                status = op(command, ok=True)
+                self.assertIn(status.pop("ttlSeconds"), range(901))
+                self.assertEqual(status, {"ok": True, "mode": "trial", "phase": phase,
+                                          "paused": phase == "paused", "expiresAt": provider.trial_deadline})
+            op("unpause", "--holds", self.holds)
+            self.assertEqual(provider.calls[1:], [("GET", "/_t3/operator/status")] * 2 +
+                             [("POST", "/_t3/operator/pause"), ("GET", "/_t3/operator/status")])
+            self.assertEqual(self.journal.read_bytes(), before)
+
+    def test_trial_expired_pause_and_lost_replies(self):
+        provider = self.trial_setup()
+        state = json.loads(self.journal.read_text())
+        state["trialUntil"] = "2001-01-01T00:00:00.001Z"
+        private(self.journal, state)
+        provider.trial_deadline = 978307200001
+        expired = {"ok": True, "mode": "trial", "phase": "expired", "paused": False,
+                   "ttlSeconds": 0, "expiresAt": provider.trial_deadline}
+        with serve(provider) as port:
+            self.assertEqual(self.op("status", port=port), expired)
+            provider.failure = "lost-before"
+            self.assertIn("unconfirmed", self.op("pause", port=port, ok=False))
+            self.assertFalse(provider.paused)
+            provider.failure = "lost-after"
+            for command in ("pause", "status", "pause"):
+                self.assertEqual(self.op(command, port=port), {**expired, "paused": True})
+            get = ("GET", "/_t3/operator/status")
+            post = ("POST", "/_t3/operator/pause")
+            self.assertEqual(provider.calls, [get, get, post, get, get, post, get, get, get])
+            for provider.status_patch in ({"ttlSeconds": 1}, {"phase": "paused"}):
+                self.op("status", port=port, ok=False)
+
+    def test_trial_status_rejections(self):
+        provider = self.trial_setup()
+        automatic = provider.status()
+        with serve(provider) as self.endpoint:
+            self.issue()
+            deadline = provider.trial_deadline = trial_deadline(self.journal)
+            for patch in ({"mode": "auto"}, {"renewal": "idle"}, {"extra": NOISE}, {"phase": [NOISE]},
+                          {"paused": 0}, {"phase": "paused"}, {"paused": True}, {"phase": "ready"},
+                          {"phase": "expired", "ttlSeconds": 0}, {"expiresAt": deadline + 1},
+                          {"expiresAt": float(deadline)}, {"expiresAt": True}, {"ttlSeconds": False},
+                          {"ttlSeconds": -1}, {"ttlSeconds": 0}, {"ttlSeconds": 1801}, {"ttlSeconds": 1.5}):
+                with self.subTest(patch=patch):
+                    provider.status_patch = patch
+                    self.op("pause", port=self.endpoint, ok=False)
+            provider.status_patch = {}
+            valid = provider.status
+            for body in (automatic, {k: v for k, v in valid().items() if k != "mode"}):
+                provider.status = lambda body=body: body
+                self.op("pause", port=self.endpoint, ok=False)
+            self.assertTrue(all(method == "GET" for method, _ in provider.calls))
+
+            # A different installation cannot confirm a pause, even on readback.
+            get = ("GET", "/_t3/operator/status")
+            post = ("POST", "/_t3/operator/pause")
+            for provider.failure in (None, "lost-after"):
+                provider.calls.clear()
+                provider.paused = False
+                provider.status = lambda: {**valid(), "expiresAt": deadline + 1} if provider.paused else valid()
+                self.op("pause", port=self.endpoint, ok=False)
+                self.assertTrue(provider.paused)
+                self.assertEqual(provider.calls, [get, post, get] if provider.failure else [get, post])
+
+    def test_trial_requires_fresh_disposable_setup(self):
+        disposable = self.init_args(DISPOSABLE, "owner-test")
+        for index, coordinates in enumerate((self.coordinates, [*disposable, "--expect-environment", self.pin],
+                                             disposable)):
+            self.state = self.root / str(index)
+            self.cli_env = None
+            self.op("init", *coordinates)
+            with serve(Provider({})) as port:
+                # Even a regression must never pick up the host's Boat executable.
+                self.cli_env = {"PATH": str(self.root)}
+
+                def reject():
+                    self.assertIn("trial", self.op("trial-bundle", "--holds", self.holds, port=port, ok=False))
+
+                reject()
+                self.op("pin", self.pin, port=port)
+                reject()
+                self.op("port-import", self.port, port=port)
+                if coordinates == disposable:
+                    self.op("boat-key", self.key, port=port)
+                reject()
+                self.assertFalse((self.state / "edge").exists())
+                self.assertFalse((self.state / "secrets.json").exists())
+
+    def test_setup_retry_and_pins(self):
+        self.op("init", *self.coordinates, "--expect-environment", self.pin)
+        runtime = self.state / "runtime.json"
+        identity = json.loads((self.state / "installation.json").read_text())["identity"]
+        self.assertNotIn("workers_dev_subdomain", identity)
+        self.op("init", *self.init_args(DISPOSABLE, "owner-test"), "--expect-environment", self.pin, ok=False)
+        first = runtime.read_bytes()
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(runtime.stat().st_mode), 0o600)
+        self.assertEqual(set(json.loads(first)), {"publicOrigin", "boatOrigin", "runtimeToken"})
+        self.assertRegex(json.loads(first)["runtimeToken"], r"^[\w-]{42}[AEIMQUYcgkosw048]$")
+        self.assertEqual(self.op("dry-run")["pinned"], False)
+        self.assertEqual(runtime.read_bytes(), first)
+        self.op("bundle", ok=False)
+        runtime.unlink()
+        self.op("init", *self.coordinates, "--expect-environment", self.pin)
+        self.assertEqual(runtime.read_bytes(), first)
+        self.op("init", *self.coordinates, "--expect-environment", self.pin, "--machine", "bx_23456788", ok=False)
+        self.op("pin", private(self.root / "wrong-id", OTHER_ID), ok=False)
+        self.op("pin", self.pin)
+        self.op("pin", self.pin)
+        self.op("boat-key", self.key)
+        self.op("boat-key", self.key)
+        self.op("boat-key", private(self.root / "other-key", "boat_other"), ok=False)
+        self.op("port-import", private(self.root / "public-port", {**self.port_receipt, "access": "public"}), ok=False)
+        self.op("port-import", private(self.root / "wrong-port", {**self.port_receipt, "url": BOAT + ".test?_token=x"}), ok=False)
+        self.op("port-import", self.port)
+        self.op("bundle")
+        keys = (self.state / "secrets.json").read_bytes()
+        self.op("bundle")
+        self.assertEqual((self.state / "secrets.json").read_bytes(), keys)
+        conf = (self.state / "edge/wrangler.toml").read_text()
+        self.assertIn("workers_dev = false", conf)
+        self.assertIn("preview_urls = false", conf)
+        self.assertIn('PUBLIC_ORIGIN = "' + ORIGIN + '"', conf)
+        self.assertIn('name = "t3-fixture"', conf)
+        self.assertIn('new_sqlite_classes = ["Installation"]', conf)
+        self.assertIn('ENVIRONMENT_ID = "' + ENV_ID + '"', conf)
+        self.assertNotIn(PORT_TOKEN, conf)
+        self.assertEqual(len(set(json.loads(keys).values())), 6)
+        for module in (ROOT / "product/edge/src").glob("*.js"):
+            self.assertEqual(module.read_bytes(), (self.state / "edge/src" / module.name).read_bytes())
+        self.state.chmod(0o750)
+        self.op("dry-run", ok=False)
+        self.state.chmod(0o700)
+        runtime.unlink()
+        runtime.symlink_to(self.key)
+        self.op("init", *self.coordinates, "--expect-environment", self.pin, ok=False)
+        self.assertEqual(self.key.read_text(), SECRET + "\n")
+
+    def test_wake_set_replace_retry_and_cancel(self):
+        provider = Provider(self.setup_bundle())
+        first = "2090-01-02T03:04:05Z"
+        later = "2090-01-02T03:08:05.123Z"
+        renewal = {"at": ARMED["alarm"]["at"] - 1000, "state": "waiting-for-renewal"}
+        replaced = {**ARMED, "revision": 2, "wakeAt": later, "alarm": renewal}
+        cancelled = {**IDLE, "revision": 3, "state": "cancelled",
+                     "alarm": {"at": renewal["at"], "state": None}}
+        get = ("GET", WAKE)
+        activate = [("GET", f"/api/v1/sandboxes/{MACHINE}"), ("GET", "/api/v1/limits")]
+        with serve(provider) as port:
+            provider.wake_replies = [IDLE]
+            self.assertEqual(self.op("wake-status", port=port), {"ok": True, **IDLE})
+            self.assertEqual(provider.calls, [get])
+            for before, when, rev, replies, after in (
+                (IDLE, first, 0, [None, ARMED], ARMED),
+                (ARMED, first, 0, [ARMED], ARMED),
+                ({**ARMED, "alarm": {"at": None, "state": "missing"}}, first, 0, [ARMED], ARMED),
+                (ARMED, later, 1, [replaced], replaced),
+            ):
+                provider.calls.clear()
+                provider.wake_replies = [before, *replies]
+                result = self.op("wake-set", when, "--revision", rev, "--holds", self.holds, port=port)
+                self.assertEqual(result, {"ok": True, **after})
+                self.assertEqual(provider.calls, [get, *activate, ("PUT", WAKE)] + [get] * (len(replies) - 1))
+                self.assertEqual(provider.wake_writes.pop(), ("PUT", [f'"{rev}"'], "text/plain", when.encode()))
+
+            private(self.holds, MACHINE)
+            provider.calls.clear()
+            paused = {**cancelled, "paused": True, "alarm": IDLE["alarm"]}
+            provider.wake_replies = [replaced, None, cancelled, paused, paused]
+            for expected in (cancelled, paused):
+                result = self.op("wake-cancel", "--revision", 2, port=port)
+                self.assertEqual(result, {"ok": True, **expected})
+            self.assertEqual(provider.calls, [get, ("DELETE", WAKE), get, get, ("DELETE", WAKE)])
+            self.assertEqual(provider.wake_writes, [("DELETE", ['"2"'], None, b"")] * 2)
+
+    def test_wake_refusals(self):
+        provider = Provider(self.setup_bundle())
+        with serve(provider) as port:
+            def refuse(when=ARMED["wakeAt"], revision="0"):
+                return self.op("wake-set", when, "--holds", self.holds, "--revision", revision, port=port, ok=False)
+
+            for when in ("2020-01-01T00:00:00Z", "2090-02-29T00:00:00Z", "2090-01-01T24:00:00Z",
+                         "2090-01-01T00:00:00.1Z", "2090-01-01T00:00:00+00:00", ARMED["wakeAt"] + "\n"):
+                refuse(when)
+            for revision in ("-1", "01", "+1", "0.0", "1_0", "９", 2**53 - 1, 2**53):
+                refuse(revision=revision)
+            self.op("wake-cancel", port=port, ok=False)
+            self.op("wake-cancel", "--revision", 0, "--revision", 1, port=port, ok=False)
+            self.op("wake-set", ARMED["wakeAt"], "--revision", 0, port=port, ok=False)
+            self.assertEqual(provider.calls, [])
+            provider.wake_replies = [{**IDLE, "paused": True}, {**ARMED, "revision": 2}, IDLE, IDLE, IDLE]
+            refuse()
+            refuse()
+            private(self.holds, MACHINE)
+            refuse()
+            private(self.holds, "")
+            provider.machine["id"] = OTHER_ID
+            refuse()
+            provider.machine["id"] = MACHINE
+            provider.limits["nextStartDollars"] = 1
+            refuse()
+            self.assertEqual(provider.wake_replies, [])
+            self.assertEqual(provider.wake_writes, [])
+            self.assertTrue(all(method == "GET" for method, _ in provider.calls))
+
+    def test_wake_unconfirmed(self):
+        provider = Provider(self.setup_bundle())
+        with serve(provider) as port:
+            for replies in ([None, IDLE], [None, 503], [412], [409], [403], [503, {**ARMED, "revision": 2}],
+                            [{**ARMED, "revision": 2}], [{**ARMED, "paused": True}],
+                            [{**ARMED, "alarm": {"state": "missing", "at": None}}],
+                            [{**ARMED, "alarm": {"state": "unconfirmed", "at": 1}}],
+                            [None, {**ARMED, "wakeAt": "2090-01-02T03:04:06.000Z",
+                                    "alarm": {"state": "confirmed", "at": ARMED["alarm"]["at"] + 1000}}]):
+                provider.calls.clear()
+                provider.wake_replies = [IDLE, *replies]
+                self.op("wake-set", ARMED["wakeAt"], "--revision", 0, "--holds", self.holds, port=port, ok=False)
+                self.assertEqual([m for m, p in provider.calls if p == WAKE],
+                                 ["GET", "PUT"] + ["GET"] * (len(replies) - 1))
+            provider.wake_replies = [IDLE, None, ARMED]
+            self.op("wake-cancel", "--revision", 0, port=port, ok=False)
+            self.assertEqual(provider.calls[-3:], [("GET", WAKE), ("DELETE", WAKE), ("GET", WAKE)])
+
+    def test_wake_status_schema(self):
+        provider = Provider(self.setup_bundle())
+        with serve(provider) as port:
+            for view in ({**ARMED, "alarm": {"state": "missing", "at": None}},
+                         {**ARMED, "state": "observing", "phase": "starting",
+                          "observedAt": ARMED["alarm"]["at"] + 5,
+                          "alarm": {"state": "confirmed", "at": ARMED["alarm"]["at"] + 10000}},
+                         {**ARMED, "state": "missed", "alarm": IDLE["alarm"]},
+                         {**ARMED, "state": "unconfirmed", "alarm": IDLE["alarm"]},
+                         {**ARMED, "state": "disarmed", "paused": True, "alarm": IDLE["alarm"]},
+                         {**ARMED, "state": "done", "phase": "ready", "alarm": IDLE["alarm"],
+                          "observedAt": ARMED["alarm"]["at"] + 5}):
+                provider.wake_replies = [{**view, "alarm": {**view["alarm"], "extra": NOISE}}]
+                self.assertEqual(self.op("wake-status", port=port), {"ok": True, **view})
+            for patch in ({"revision": True}, {"revision": 2**53}, {"state": NOISE}, {"phase": [NOISE]},
+                          {"paused": 0}, {"wakeAt": NOISE}, {"observedAt": -1}, {"alarm": {}},
+                          {"alarm": {"state": "confirmed", "at": 1}}, {"alarm": {"state": NOISE, "at": True}},
+                          {"alarm": {"state": "waiting-for-renewal", "at": ARMED["alarm"]["at"]}}):
+                provider.wake_replies = [{**ARMED, **patch}]
+                self.op("wake-status", port=port, ok=False)
+            self.assertTrue(all(call == ("GET", WAKE) for call in provider.calls))
+            provider.failure = "redirect"
+            self.assertIn("307", self.op("wake-status", port=port, ok=False))
+
+    def test_wake_setup_boundaries(self):
+        provider = self.trial_setup()
+        with serve(provider) as self.endpoint:
+            def blocked():
+                provider.calls.clear()
+                for args in (("wake-status",), ("wake-cancel", "--revision", 0),
+                             ("wake-set", ARMED["wakeAt"], "--revision", 0, "--holds", self.holds)):
+                    self.op(*args, port=self.endpoint, ok=False)
+                self.assertEqual(provider.calls, [])
+
+            blocked()
+            self.issue()
+            blocked()
+            state = json.loads(self.journal.read_text())
+            del state["trialUntil"]
+            state["keys"]["BOAT_API_KEY"] = SECRET
+            state["rotation"] = {"result": "pending"}
+            private(self.journal, state)
+            blocked()
+
+    def test_controls_readback_and_vetoes(self):
+        provider = Provider(self.setup_bundle())
+        with serve(provider) as port:
+            self.assertFalse(self.op("status", port=port)["paused"])
+            self.assertEqual(provider.calls, [("GET", "/_t3/operator/status")])
+            provider.failure = "lost-after"
+            self.assertTrue(self.op("pause", port=port)["paused"])
+            post = ("POST", "/_t3/operator/pause")
+            self.assertEqual(provider.calls.count(post), 1)
+            self.assertTrue(self.op("pause", port=port)["paused"])
+            self.assertEqual(provider.calls.count(post), 1)
+            provider.failure = "lost-before"
+            self.op("unpause", "--holds", self.holds, port=port, ok=False)
+            self.assertTrue(provider.paused)
+            self.assertEqual(provider.calls.count(("POST", "/_t3/operator/unpause")), 1)
+            provider.failure = None
+            self.assertFalse(self.op("unpause", "--holds", self.holds, port=port)["paused"])
+            before = len(provider.calls)
+            self.assertFalse(self.op("unpause", "--holds", self.holds, port=port)["paused"])
+            self.assertEqual(provider.calls[before:], [("GET", "/_t3/operator/status")])
+            self.assertEqual(provider.calls.count(("POST", "/_t3/operator/unpause")), 2)
+            private(self.holds, MACHINE + "\n")
+            before = len(provider.calls)
+            self.op("boat-check", "start", "--holds", self.holds, port=port, ok=False)
+            self.assertEqual(len(provider.calls), before)
+            private(self.holds, "")
+            provider.machine["labels"]["extra"] = "untested"
+            self.op("boat-check", "start", "--holds", self.holds, port=port, ok=False)
+            del provider.machine["labels"]["extra"]
+            provider.limits["nextStartDollars"] = 0.01
+            self.op("boat-check", "start", "--holds", self.holds, port=port, ok=False)
+            provider.limits["nextStartDollars"] = False
+            self.op("boat-check", "start", "--holds", self.holds, port=port, ok=False)
+            provider.limits["nextStartDollars"] = 0
+            self.assertEqual(self.op("boat-check", "start", "--holds", self.holds, port=port)["machine"], "archived")
+            for provider.failure, code in (("status-forbidden", "403"), ("redirect", "307")):
+                before = len(provider.calls)
+                self.assertIn("HTTP " + code, self.op("status", port=port, ok=False))
+                self.assertEqual(provider.calls[before:], [("GET", "/_t3/operator/status")])
+            provider.failure = None
+            provider.status_patch = {"phase": [NOISE]}
+            self.op("status", port=port, ok=False)
+            provider.status_patch = {"mode": "trial"}
+            self.op("status", port=port, ok=False)
+            self.op("ready", port=port)
+            provider.ready_id = OTHER_ID
+            self.op("ready", port=port, ok=False)
+            journal = self.state / "installation.json"
+            state = json.loads(journal.read_text())
+            state["identity"]["PUBLIC_ORIGIN"] = "http://t3.example.test"
+            private(journal, state)
+            before = len(provider.calls)
+            self.op("status", port=port, ok=False)
+            self.assertEqual(len(provider.calls), before)
+            self.assertFalse(any(method == "POST" and path.startswith("/api/") for method, path in provider.calls))
+
+    def test_rotation_retry_roll_forward_and_rollback(self):
+        keys = self.setup_bundle()
+        provider = Provider(keys)
+        with serve(provider) as port:
+            options = ["--id", "rotate-1", "--holds", self.holds]
+            self.op("rotate-stage", *options, port=port, ok=False)
+            self.op("pause", port=port)
+            new_secret = "boat_synthetic_rotated_fixture"
+            new_key = private(self.root / "candidate-boat-key", new_secret)
+            self.op("rotate-stage", *options, "--boat-key-file", new_key, port=port, ok=False)
+            provider.boat_keys.add(new_secret)
+            self.op("rotate-stage", *options, "--boat-key-file", new_key, port=port)
+            new_path = self.state / "secrets-next.json"
+            proposed = json.loads(new_path.read_text())
+            provider.keys = proposed
+            self.op("rotate-stage", *options, "--boat-key-file", new_key, port=port)
+            self.assertEqual(json.loads(new_path.read_text()), proposed)
+            self.op("unpause", "--holds", self.holds, port=port, ok=False)
+            self.op("rotate-finish", *options, "--rollback", port=port, ok=False)
+            provider.failure = "login-forbidden"
+            before = len(provider.calls)
+            self.assertIn("owner key change unconfirmed", self.op("rotate-finish", *options, port=port, ok=False))
+            self.assertEqual(provider.calls[before:], [
+                ("GET", f"/api/v1/sandboxes/{MACHINE}"),
+                ("GET", "/_t3/operator/status"), ("GET", "/_t3/operator/status"),
+                ("POST", "/_t3/login"),
+            ])
+            self.assertEqual(json.loads((self.state / "secrets.json").read_text()), keys)
+            provider.failure = None
+            self.assertEqual(self.op("rotate-finish", *options, port=port)["rotation"], "active")
+            self.assertEqual(self.op("rotate-finish", *options, port=port)["rotation"], "active")
+            self.assertTrue(self.op("status", port=port)["paused"])
+            self.assertEqual(json.loads((self.state / "secrets.json").read_text()), proposed)
+            for name in ("RUNTIME_TOKEN", "BOAT_PORT_AUTH"):
+                self.assertEqual(keys[name], proposed[name])
+            self.assertEqual(proposed["BOAT_API_KEY"], new_secret)
+            for name in ("OWNER_KEY", "OPERATOR_KEY", "SESSION_KEY"):
+                self.assertNotEqual(keys[name], proposed[name])
+            options[1] = "rotate-2"
+            self.op("rotate-stage", *options, port=port)
+            self.assertEqual(self.op("rotate-finish", *options, "--rollback", port=port)["rotation"], "cancelled")
+            self.assertFalse(new_path.exists())
+            options[1] = "rotate-1"
+            self.assertEqual(self.op("rotate-stage", *options, port=port)["rotation"], "active")
+            self.assertEqual(json.loads((self.state / "secrets.json").read_text()), proposed)
+
+    def test_export_chain_and_failure(self):
+        self.op("init", *self.coordinates)
+        self.op("pin", self.pin)
+        vault_dir = self.root / "vault"
+        vault_dir.mkdir(mode=0o700)
+        data = self.root / "data"
+        helper = private(self.root / "verify", """#!/usr/bin/env python3
+import argparse, hashlib, json
+from pathlib import Path
+p = argparse.ArgumentParser()
+p.add_argument('command', choices=['verify'])
+for field in ('data-root', 'vault-dir', 'key', 'generation', 'sha256', 'max-bytes', 'expect-environment'):
+    p.add_argument('--' + field, required=True)
+a = p.parse_args()
+assert a.expect_environment == 'd1f6cf34-7197-465a-9331-8d9673806cb5'
+raw = (Path(a.vault_dir) / (a.generation + '.tar.age')).read_bytes()
+if hashlib.sha256(raw).hexdigest() != a.sha256 or len(raw) != int(a.max_bytes):
+    raise SystemExit('synthetic-private-upstream-diagnostic')
+receipt = json.loads(raw)
+print(json.dumps({**receipt, 'bytes': len(raw), 'sha256': a.sha256}))
+""")
+        helper.chmod(0o700)
+        options = ["--vault-cli", helper, "--vault-dir", vault_dir, "--key", self.key, "--data-root", data]
+
+        def make(generation, parent):
+            raw = json.dumps({"generation": generation, "parentSha256": parent}).encode()
+            artifact = vault_dir / f"{generation}.tar.age"
+            artifact.write_bytes(raw)
+            artifact.chmod(0o400)
+            return {"generation": generation, "parentSha256": parent,
+                    "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+
+        first = make(1, None)
+        first_file = private(self.root / "first", first)
+        second = make(2, first["sha256"])
+        second_file = private(self.root / "second", second)
+        self.op("export", *options, "--receipt", second_file, ok=False)
+        self.assertEqual(self.op("export", *options, "--receipt", first_file)["generation"], 1)
+        self.assertEqual(self.op("export", *options, "--receipt", first_file)["sha256"], first["sha256"])
+        accepted = self.state / "backup.json"
+        previous = accepted.read_bytes()
+        self.op("export", *options, "--receipt", private(self.root / "wrong", {**second, "sha256": "0" * 64}), ok=False)
+        self.op("export", *options, "--receipt", private(self.root / "wrong", {**second, "parentSha256": "0" * 64}), ok=False)
+        self.assertEqual(accepted.read_bytes(), previous)
+        self.assertEqual(self.op("export", *options, "--receipt", second_file)["generation"], 2)
+        self.op("export", *options, "--receipt", first_file, ok=False)
+        self.assertEqual(self.op("verify-backup", *options)["sha256"], second["sha256"])
+        artifact = vault_dir / "2.tar.age"
+        artifact.chmod(0o600)
+        artifact.write_bytes(b"x" * second["bytes"])
+        artifact.chmod(0o400)
+        self.op("verify-backup", *options, ok=False)
+        self.assertEqual(json.loads(accepted.read_text())["receipt"], second)
+
+    @unittest.skipUnless(os.environ.get("T3_OPERATOR_VAULT"), "set T3_OPERATOR_VAULT to the built vault")
+    def test_real_vault_export_and_restore(self):
+        binary = Path(os.environ["T3_OPERATOR_VAULT"]).resolve(strict=True)
+        self.op("init", *self.coordinates)
+        self.op("pin", self.pin)
+        archive = self.root / "archive"
+        identities = self.root / "identities"
+        data = self.root / "data"
+        for directory in (archive, identities, data):
+            directory.mkdir(mode=0o700)
+        key = identities / "key"
+        paths = ["--data-root", data, "--vault-dir", archive, "--key", key]
+
+        def vault(*args):
+            result = subprocess.run([binary, *args, *map(str, paths)], capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            return result.stdout
+
+        identity = data / ".t3/userdata/environment-id"
+        identity.parent.mkdir(parents=True)
+        private(identity, ENV_ID + "\n")
+        private(data / "draft", "first draft\n")
+        vault("keygen")
+        out = vault("snapshot", "--quiesced", "--generation", "1")
+        self.assertEqual(out, vault("snapshot", "--quiesced", "--generation", "1"))
+        first = json.loads(out)
+        private(data / "draft", "second draft\n")
+        second = json.loads(vault("snapshot", "--quiesced", "--generation", "2", "--parent-sha256", first["sha256"]))
+        options = ["--vault-cli", binary, *paths]
+        receipt = self.root / "receipt"
+        for item in (first, second):
+            result = self.op("export", *options, "--receipt", private(receipt, item))
+            self.assertEqual(result, {"ok": True, **item})
+        accepted = self.state / "backup.json"
+        pin = accepted.read_bytes()
+        self.assertEqual(self.op("export", *options, "--receipt", receipt), {"ok": True, **second})
+        self.assertEqual(accepted.read_bytes(), pin)
+        self.assertEqual(self.op("verify-backup", *options), {"ok": True, **second})
+        private(identity, OTHER_ID + "\n")
+        third = json.loads(vault("snapshot", "--quiesced", "--generation", "3", "--parent-sha256", second["sha256"]))
+        # A healthy source tree cannot vouch for a different archived identity.
+        private(identity, ENV_ID)
+        self.op("export", *options, "--receipt", private(receipt, third), ok=False)
+        self.assertEqual(accepted.read_bytes(), pin)
+        self.assertEqual(self.op("verify-backup", *options), {"ok": True, **second})
+        data.rename(self.root / "preserved-source")
+        vault("restore", "--generation", "2", "--sha256", second["sha256"])
+        self.assertEqual((data / "draft").read_text(), "second draft\n")
+
+    @unittest.skipUnless(os.environ.get("T3_OPERATOR_WRANGLER"), "set T3_OPERATOR_WRANGLER to a trusted Wrangler")
+    def test_wrangler_dry_run(self):
+        for origin, label in ((ORIGIN, None), (DISPOSABLE, "owner-test")):
+            with self.subTest(origin=origin):
+                self.state = self.root / (label or "custom")
+                self.wrangler_dry_run(self.setup_bundle(origin, label))
+        self.state = self.root / "trial"
+        provider = self.trial_setup()
+        with serve(provider) as self.endpoint:
+            self.issue()
+        output = self.wrangler_dry_run(provider.keys)
+        until = json.loads(self.journal.read_text())["trialUntil"]
+        self.assertIn(f'env.BOAT_TRIAL_UNTIL ("{until}")', output)
+        self.assertNotIn("BOAT_API_KEY", output)
+        self.assertEqual(output.count('("(hidden)")'), 5)
+        for name in provider.keys:
+            self.assertIn(f'env.{name} ("(hidden)")', output)
+
+    def wrangler_dry_run(self, keys):
+        out = self.state / "out"
+        env = {"HOME": str(self.root), "TMPDIR": str(self.root), "PATH": os.environ["PATH"], "CI": "1",
+               "WRANGLER_SEND_METRICS": "false", "WRANGLER_LOG_PATH": str(self.root / "wrangler.log")}
+        result = subprocess.run([
+            os.environ["T3_OPERATOR_WRANGLER"], "deploy", "--dry-run",
+            "--config", self.state / "edge/wrangler.toml", "--outdir", out,
+            "--secrets-file", self.state / "secrets.json",
+        ], env=env, cwd=self.root, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Installation", result.stdout)
+        self.assertTrue((out / "worker.js").is_file())
+        for secret in keys.values():
+            self.assertNotIn(secret, result.stdout + result.stderr)
+            for path in out.rglob("*"):
+                if path.is_file():
+                    self.assertNotIn(secret.encode(), path.read_bytes())
+        return result.stdout
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

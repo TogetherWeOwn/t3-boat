@@ -1,0 +1,944 @@
+#!/usr/bin/env python3
+"""Private single-owner setup and operations for T3 Code on Boat."""
+
+import argparse
+import datetime as dt
+import fcntl
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib import error, parse, request
+
+
+ROOT = Path(__file__).resolve().parents[2]
+BOAT_API = "https://boat.dev/api/v1"
+LIMIT = 256 * 1024
+MARGIN = 1200
+MAX_DATE_MS = 8_640_000_000_000_000  # JavaScript Date limit
+ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}"
+LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+TOKEN = r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]"
+PORT_TOKEN = r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]{1,4096}"
+UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+SHA = r"[0-9a-f]{64}"
+GATEWAY_KEYS = ("OWNER_KEY", "OPERATOR_KEY", "SESSION_KEY")
+PHASES = {"unknown", "running", "ready", "off", "starting", "stopping",
+          "unavailable", "lease-expired", "limits", "resume-unconfirmed", "paused"}
+
+
+class Invalid(Exception):
+    pass
+
+
+class NoReply(Invalid):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Invalid(message)
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def number(value):
+    return type(value) in (float, int) and math.isfinite(value)
+
+
+def integer(value, minimum=0, maximum=2**53 - 1):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def json_bytes(value):
+    return (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "duplicate JSON field")
+    return result
+
+
+def decode(raw):
+    try:
+        require(len(raw) <= LIMIT, "input exceeds size limit")
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        raise Invalid("invalid JSON") from None
+
+
+def private_dir(path, create=False):
+    if create:
+        try:
+            path.mkdir(mode=0o700)
+            sync_dir(path.parent)
+        except FileExistsError:
+            pass
+    meta = path.lstat()
+    require(stat.S_ISDIR(meta.st_mode) and stat.S_IMODE(meta.st_mode) == 0o700
+            and meta.st_uid == os.geteuid(), "directory must be caller-owned with mode 0700")
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def private_file(path, mode=0o600, flags=os.O_RDONLY):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        meta = os.fstat(fd)
+        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.geteuid()
+                and meta.st_nlink == 1 and stat.S_IMODE(meta.st_mode) == mode,
+                "file must be caller-owned, private, regular and have one link")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_private(path):
+    with os.fdopen(private_file(path), "rb") as source:
+        data = source.read(LIMIT + 1)
+    require(len(data) <= LIMIT, "input exceeds size limit")
+    return data
+
+
+def write_private(path, data, replace=False):
+    try:
+        previous = read_private(path)
+    except FileNotFoundError:
+        previous = None
+    if previous == data:
+        sync_dir(path.parent)
+        return
+    require(previous is None or replace, "existing private output differs")
+    fd, temporary = tempfile.mkstemp(prefix=".stage-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as target:
+            target.write(data)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, path)
+        sync_dir(path.parent)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def state_dir(path, create):
+    require(path.is_absolute() and path.name not in ("", ".."), "use an absolute state directory")
+    path = path.parent.resolve(strict=True) / path.name
+    require(path != ROOT and ROOT not in path.parents and path not in ROOT.parents,
+            "state directory must be outside the checkout")
+    private_dir(path, create)
+    return path
+
+
+def valid_environment(value):
+    return matches(UUID, value) and value != "00000000-0000-0000-0000-000000000000"
+
+
+def pin(path):
+    try:
+        value = read_private(path).decode("ascii").removesuffix("\n")
+    except UnicodeError:
+        raise Invalid("invalid environment ID") from None
+    require(valid_environment(value), "invalid environment ID")
+    return value
+
+
+def new_keys():
+    return {name: secrets.token_urlsafe(32) for name in GATEWAY_KEYS}
+
+
+def check_identity(identity):
+    origin = identity["PUBLIC_ORIGIN"]
+    if "workers_dev_subdomain" in identity:
+        subdomain = identity["workers_dev_subdomain"]
+        require(matches(LABEL, subdomain) and
+                origin == f'https://{identity["worker"]}.{subdomain}.workers.dev',
+                "use the exact disposable HTTPS origin for this Worker and account subdomain")
+    else:
+        host = origin.removeprefix("https://")
+        require(origin == "https://" + host and len(host) <= 253 and
+                matches(rf"{LABEL}(?:\.{LABEL})+", host) and re.search("[a-z]", host.split(".")[-1])
+                and not host.endswith((".boat.dev", ".localhost", ".workers.dev"))
+                and host not in ("boat.dev", "workers.dev"),
+                "use the canonical HTTPS origin of a custom domain")
+    require(matches(ID, identity["BOAT_MACHINE_ID"])
+            and matches(r"https://[a-z0-9](?:[a-z0-9-]{0,56}[a-z0-9])?-8787\.on\.boat\.dev",
+                        identity["BOAT_ORIGIN"])
+            and identity["BOAT_MACHINE_SIZE"] in ("small", "default")
+            and matches(r"[a-z0-9][a-z0-9-]{0,61}[a-z0-9]", identity["worker"])
+            and matches(r"[0-9a-f]{32}", identity["account"])
+            and (identity["expected"] is None or valid_environment(identity["expected"])),
+            "invalid Boat or Worker identity")
+
+
+def initialize(args):
+    identity = {
+        "PUBLIC_ORIGIN": args.origin,
+        "BOAT_ORIGIN": f"https://{args.subdomain}-8787.on.boat.dev",
+        "BOAT_MACHINE_ID": args.machine,
+        "BOAT_MACHINE_SIZE": args.size,
+        "worker": args.worker,
+        "account": args.account,
+        "expected": pin(args.expect_environment) if args.expect_environment else None,
+    }
+    if args.disposable_workers_dev is not None:
+        identity["workers_dev_subdomain"] = args.disposable_workers_dev
+    return identity
+
+
+def save(root, state):
+    write_private(root / "installation.json", json_bytes(state), replace=True)
+
+
+def gateway_files(root, state):
+    write_private(root / "owner-key", (state["keys"]["OWNER_KEY"] + "\n").encode(), replace=True)
+    trial = "trialUntil" in state
+    if trial or {"BOAT_API_KEY", "BOAT_PORT_AUTH"} <= state["keys"].keys():
+        write_private(root / "secrets.json", json_bytes(state["keys"]), replace=not trial)
+
+
+def bundle(root, state):
+    require(state.get("environment") is not None, "pin the bootstrapped environment first")
+    if "trialUntil" not in state:
+        require({"BOAT_API_KEY", "BOAT_PORT_AUTH"} <= state["keys"].keys(),
+                "import the Boat API key and private port receipt first")
+    identity = state["identity"]
+    edge = ROOT / "product/edge"
+    template, count = re.subn(r'\Aname = "[^"\n]+"\n', f'name = "{identity["worker"]}"\n',
+                              (edge / "wrangler.toml").read_text())
+    require(count == 1 and "workers_dev = false\npreview_urls = false\n" in template,
+            "unexpected committed Wrangler template")
+    if "workers_dev_subdomain" in identity:
+        template = template.replace("workers_dev = false", "workers_dev = true", 1)
+    config = f'account_id = "{identity["account"]}"\n' + template + "\n[vars]\n"
+    variables = {name: identity[name] for name in
+                 ("PUBLIC_ORIGIN", "BOAT_ORIGIN", "BOAT_MACHINE_ID", "BOAT_MACHINE_SIZE")}
+    variables["ENVIRONMENT_ID"] = state["environment"]
+    if "trialUntil" in state:
+        variables["BOAT_TRIAL_UNTIL"] = state["trialUntil"]
+    config += "".join(f"{name} = {json.dumps(value)}\n" for name, value in sorted(variables.items()))
+    target = root / "edge"
+    files = {"wrangler.toml": config.encode()}
+    files.update({f"src/{path.name}": path.read_bytes() for path in sorted((edge / "src").glob("*.js"))})
+    require("src/worker.js" in files, "missing committed Worker entry point")
+    if target.exists() or target.is_symlink():
+        private_dir(target)
+        private_dir(target / "src")
+        require({f"src/{path.name}" for path in (target / "src").iterdir()} == set(files) - {"wrangler.toml"},
+                "existing Worker module list differs")
+        for name, data in files.items():
+            require(read_private(target / name) == data, "existing Worker bundle differs")
+    else:
+        with tempfile.TemporaryDirectory(prefix=".edge-", dir=root) as temporary:
+            staged = Path(temporary) / "bundle"
+            private_dir(staged, create=True)
+            private_dir(staged / "src", create=True)
+            for name, data in files.items():
+                write_private(staged / name, data)
+            os.rename(staged, target)
+            sync_dir(root)
+    gateway_files(root, state)
+
+
+def boat_key(path):
+    raw = read_private(path).removesuffix(b"\n")
+    require(re.fullmatch(rb"boat_[!-~]{1,2043}", raw), "invalid raw Boat API key")
+    return raw.decode("ascii")
+
+
+def port_auth(path, identity):
+    receipt = decode(read_private(path))
+    require(isinstance(receipt, dict)
+            and receipt.keys() - {"title"} == {"sandboxId", "port", "access", "isProtected", "localhost", "url"}
+            and (receipt.get("title") is None or isinstance(receipt["title"], str))
+            and receipt["sandboxId"] == identity["BOAT_MACHINE_ID"]
+            and type(receipt["port"]) is int and receipt["port"] == 8787
+            and receipt["access"] == "private" and receipt["isProtected"] is True
+            and receipt["localhost"] is True and isinstance(receipt["url"], str),
+            "expected the pinned private localhost port receipt")
+    prefix = identity["BOAT_ORIGIN"] + "?_token="
+    url = receipt["url"]
+    require(url.startswith(prefix), "private port URL differs from the pinned origin")
+    encoded, separator, suffix = url[len(prefix):].partition("&")
+    require(not separator or matches(r"_generation=(?:0|[1-9][0-9]*)", suffix),
+            "invalid private port query")
+    try:
+        token = parse.unquote(encoded, errors="strict")
+    except UnicodeError:
+        raise Invalid("invalid private port token") from None
+    # Require one canonical encoding and reject hidden delimiters or double escapes.
+    require(matches(PORT_TOKEN, token) and not re.search(r"[&?#%]", token)
+            and parse.quote(token, safe="") == encoded, "invalid private port token")
+    return token
+
+
+class NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def exchange(url, headers, method="GET", data=None, json_response=True):
+    require(url.startswith("https://"), "HTTPS origin required")
+    opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
+    try:
+        req = request.Request(url, headers=headers, method=method, data=data)
+        req.add_header("User-Agent", "t3-boat-op/0.1")
+        with opener.open(req, timeout=5) as response:
+            if not json_response:
+                return response.status, response.headers
+            require(response.status == 200 and response.headers.get_content_type() == "application/json",
+                    "unexpected HTTPS response")
+            result = decode(response.read(LIMIT + 1))
+            require(isinstance(result, dict), "unexpected JSON response")
+            return response.status, result
+    except error.HTTPError as err:
+        with err:
+            return err.code, None if json_response else err.headers
+    except (OSError, ValueError, EOFError, http.client.HTTPException):
+        raise NoReply("HTTPS request failed") from None
+
+
+def get_json(url, headers, operation, method="GET"):
+    status, body = exchange(url, {"Accept": "application/json", **headers}, method)
+    require(status == 200, f"{operation} returned HTTP {status}")
+    return body
+
+
+def bearer(key):
+    return {"Authorization": f"Bearer {key}"}
+
+
+def worker_status(body):
+    require("mode" not in body and matches(r"[a-z-]+", body.get("phase")) and body["phase"] in PHASES
+            and type(body.get("paused")) is bool and isinstance(body.get("renewal"), str)
+            and body["renewal"] in {"idle", "limits", "unconfirmed", "extended"},
+            "unexpected Worker status")
+    result = {key: body[key] for key in ("phase", "paused", "renewal")}
+    for name in ("observedAt", "expiresAt", "ttlSeconds", "holdUntil", "activityUntil", "autoUntil"):
+        value = body.get(name)
+        require(name in body and (integer(value) or
+                (value is None and name in {"observedAt", "expiresAt", "ttlSeconds"})),
+                "unexpected Worker status")
+        result[name] = value
+    resume = body.get("resume")
+    require("resume" in body, "unexpected Worker status")
+    if resume is not None:
+        require(isinstance(resume, dict) and integer(resume.get("stoppedAt")) and integer(resume.get("at"))
+                and "confirmedAt" in resume and (resume["confirmedAt"] is None or integer(resume["confirmedAt"]))
+                and "status" in resume and (resume["status"] is None or integer(resume["status"], 100, 599)),
+                "unexpected Worker resume status")
+        resume = {name: resume[name] for name in ("stoppedAt", "at", "confirmedAt", "status")}
+    return {**result, "resume": resume}
+
+
+def trial_status(body, deadline, started):
+    message = "unexpected Worker trial status"
+    require(body.keys() == {"mode", "paused", "phase", "expiresAt", "ttlSeconds"}
+            and body["mode"] == "trial" and type(body["paused"]) is bool
+            and integer(body["expiresAt"]) and body["expiresAt"] == deadline
+            and integer(body["ttlSeconds"], 0, 1800), message)
+    # The Worker samples time during the exchange. Its final active second has TTL zero.
+    finished = time.time_ns() // 1_000_000
+    if body["phase"] == "expired":
+        require(deadline <= finished and body["ttlSeconds"] == 0, message)
+    else:
+        require(body["phase"] == ("paused" if body["paused"] else "active")
+                and started < deadline <= finished + 1_800_000
+                and (deadline - finished) // 1000 <= body["ttlSeconds"] <= (deadline - started) // 1000,
+                message)
+    return body
+
+
+def control(state, action="status", *, holds=None):
+    origin = state["identity"]["PUBLIC_ORIGIN"] + "/_t3/operator/"
+    headers = bearer(state["keys"]["OPERATOR_KEY"])
+    deadline = round(timestamp(state["trialUntil"]) * 1000) if "trialUntil" in state else None
+
+    def read(operation):
+        started = time.time_ns() // 1_000_000
+        if operation == "status":
+            body = get_json(origin + operation, headers, "Worker status")
+        else:
+            body = get_json(origin + operation, headers, "Worker control", "POST")
+        return worker_status(body) if deadline is None else trial_status(body, deadline, started)
+
+    current = read("status")
+    if action == "status" or current["paused"] == (action == "pause"):
+        return current
+    if action == "unpause":
+        boat_check(state, holds, "activate")
+    paused = action == "pause"
+    try:
+        result = read(action)
+        require(result["paused"] == paused, "Worker did not confirm the requested state")
+        return result
+    except Invalid as exc:
+        # A conflicting trial reply cannot be replaced by a later, valid observation.
+        if deadline is not None and not isinstance(exc, NoReply):
+            raise
+        # The request may have committed. Observe once; never replay a POST here.
+        try:
+            result = read("status")
+            if result["paused"] == paused:
+                return result
+        except Invalid:
+            pass
+        raise Invalid("Worker change unconfirmed; check status before retrying") from None
+
+
+def wake_time(value):
+    if matches(r"(?a)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z", value):
+        try:
+            return dt.datetime.fromisoformat(value[:-1] + "+00:00")
+        except ValueError:
+            pass
+    raise Invalid("expected an exact UTC wake time")
+
+
+def wake_status(body):
+    message = "unexpected Worker wake status"
+    fields = ("revision", "wakeAt", "state", "paused", "phase", "observedAt")
+    alarm = body.get("alarm")
+    require(set(fields) <= body.keys() and "error" not in body and body.get("ok", True) is True
+            and isinstance(alarm, dict) and {"state", "at"} <= alarm.keys(), message)
+    state, phase, observed = body["state"], body["phase"], body["observedAt"]
+    require(integer(body["revision"]) and type(body["paused"]) is bool
+            and state in ("idle", "armed", "observing", "done", "missed", "unconfirmed", "disarmed", "cancelled")
+            and (state == "idle") == (body["revision"] == 0)
+            and (state in ("idle", "cancelled")) == (body["wakeAt"] is None), message)
+    if phase is None:
+        require(observed is None and state != "done", message)
+    else:
+        require(isinstance(phase, str) and phase in PHASES and integer(observed, 1, MAX_DATE_MS)
+                and state in ("observing", "done", "disarmed", "unconfirmed"), message)
+
+    kind, at = alarm["state"], alarm["at"]
+    require((at is None or integer(at, 1, MAX_DATE_MS))
+            and kind in (None, "confirmed", "waiting-for-renewal", "missing", "unconfirmed"), message)
+    if body["wakeAt"] is not None:
+        millis = round(wake_time(body["wakeAt"]).timestamp() * 1000)
+        require(len(body["wakeAt"]) == 24 and millis > 0, message)
+    if kind is None:
+        # A renewal alarm can remain after the wake is cancelled.
+        require(state not in ("armed", "observing"), message)
+    else:
+        # An overdue pending wake can already read as missed or unconfirmed.
+        require(not body["paused"] and state in ("armed", "observing", "missed", "unconfirmed")
+                and (kind == "missing") == (at is None), message)
+        if state in ("armed", "missed"):
+            require((kind != "confirmed" or at == millis)
+                    and (kind != "waiting-for-renewal" or at < millis), message)
+        elif kind == "confirmed":
+            require(at > millis, message)
+    return {**{name: body[name] for name in fields}, "alarm": {"state": kind, "at": at}}
+
+
+def wake(state, args):
+    url = state["identity"]["PUBLIC_ORIGIN"] + "/_t3/operator/wake"
+    headers = bearer(state["keys"]["OPERATOR_KEY"])
+
+    def read():
+        return wake_status(get_json(url, headers, "Worker wake"))
+
+    if args.command == "wake-status":
+        return read()
+    require(len(args.revision) == 1 and matches(r"0|[1-9][0-9]{0,15}", args.revision[0]), "invalid wake revision")
+    revision = int(args.revision[0])
+    require(integer(revision + 1), "invalid wake revision")
+    setting = args.command == "wake-set"
+    desired = None
+    if setting:
+        target = wake_time(args.utc)
+        require(target > dt.datetime.now(dt.timezone.utc), "wake time must be in the future")
+        desired = target.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def matches_change(view):
+        return (view["revision"] == revision + 1 and view["wakeAt"] == desired
+                and view["state"] == ("armed" if setting else "cancelled"))
+
+    current = read()
+    # Only the original precondition can replay the last change and repair a missing alarm.
+    require(current["revision"] == revision or matches_change(current), "wake revision changed; check wake-status")
+    write_headers = {**headers, "Accept": "application/json", "If-Match": f'"{revision}"'}
+    if setting:
+        require(not current["paused"], "Worker is paused")
+        boat_check(state, args.holds, "activate")
+        require(target > dt.datetime.now(dt.timezone.utc), "wake time must be in the future")
+        write_headers["Content-Type"] = "text/plain"
+    try:
+        code, body = exchange(url, write_headers, "PUT" if setting else "DELETE",
+                              args.utc.encode() if setting else None)
+    except Invalid:
+        code = None
+    if code is not None and code < 500:
+        require(code == 200, f"Worker wake returned HTTP {code}; check wake-status")
+    unconfirmed = "wake change unconfirmed; check wake-status"
+    try:
+        result = wake_status(body) if code == 200 else read()
+    except Invalid:
+        raise Invalid(unconfirmed) from None
+    require(matches_change(result), unconfirmed)
+    if setting:
+        require(result["alarm"]["state"] in ("confirmed", "waiting-for-renewal"), unconfirmed)
+    return result
+
+
+def timestamp(value):
+    if matches(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", value):
+        try:
+            return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except (ValueError, OverflowError):
+            pass
+    return -1
+
+
+def check_included(limits, now, seconds, modes):
+    plan = limits.get("planIncluded")
+    keep = limits.get("keepGoing")
+    remaining = limits.get("subscriptionRemainingSeconds")
+    require(all(limits.get(k) is None for k in ("team", "teamId", "teamRole", "nextSeat"))
+            and (limits.get("linearSeats") is None or integer(limits["linearSeats"], 0, 0))
+            and isinstance(keep, dict)
+            and keep.get("enabled") is False and keep.get("mode") in modes
+            and (remaining is None or integer(remaining, seconds))
+            and isinstance(plan, dict) and number(plan.get("vmHoursRemaining"))
+            and plan["vmHoursRemaining"] * 3600 >= seconds
+            and timestamp(plan.get("periodEnd")) > now + seconds, "included Boat capacity unconfirmed")
+
+
+def check_capacity(limits, now, starting):
+    require(limits.get("ok") is True, "included Boat capacity unconfirmed")
+    check_included(limits, now, MARGIN, (None, "fail"))
+    if starting:
+        starts = limits.get("starts")
+        quote = limits.get("nextStartDollars")
+        require(limits.get("canStart") is True and number(quote) and quote == 0
+                and integer(limits.get("activeSandboxes")) and integer(limits.get("maxActiveSandboxes"))
+                and limits["activeSandboxes"] < limits["maxActiveSandboxes"] and isinstance(starts, dict)
+                and all(isinstance(starts.get(window), dict) and integer(starts[window].get("remaining"), 3)
+                        for window in ("minute", "hour", "day")), "included Boat start unconfirmed")
+
+
+def check_holds(holds, machine):
+    try:
+        lines = read_private(holds).decode("ascii").splitlines()
+    except UnicodeError:
+        raise Invalid("invalid hold list") from None
+    held = [line.partition("#")[0].strip() for line in lines]
+    require(all(not entry or matches(ID, entry) for entry in held), "invalid hold list")
+    require(machine not in held, "Boat machine is held")
+
+
+def check_machine(identity, sandbox):
+    labels = {"project": "t3-boat", "task": "personal-t3", "t3-incarnation": identity["worker"]}
+    require(isinstance(sandbox, dict)
+            and sandbox.get("id") == identity["BOAT_MACHINE_ID"] and sandbox.get("labels") == labels
+            and "team" in sandbox and sandbox["team"] is None and sandbox.get("access") == "owner"
+            and all(sandbox.get(field) is None for field in ("teamId", "teamRole", "visibility", "dataExpiredAt"))
+            and sandbox.get("type") == identity["BOAT_MACHINE_SIZE"]
+            and f'https://{sandbox.get("subdomain")}-8787.on.boat.dev' == identity["BOAT_ORIGIN"]
+            and number(sandbox.get("billingMultiplier")) and 0 < sandbox["billingMultiplier"] <= 1
+            and type(sandbox.get("snapshotAvailable")) is bool, "Boat ownership or machine pin differs")
+    stop = sandbox.get("stop")
+    require(stop is None or (isinstance(stop, dict) and stop.get("status") in ("completed", "failed", "superseded")),
+            "Boat stop has not settled")
+    return stop
+
+
+def running_until(sandbox):
+    return timestamp(sandbox.get("archiveAfter")) if sandbox.get("state") in ("ready", "idle", "running") else -1
+
+
+def boat_check(state, holds, purpose, key=None):
+    identity = state["identity"]
+    machine = identity["BOAT_MACHINE_ID"]
+    check_holds(holds, machine)
+    secret = key or state["keys"].get("BOAT_API_KEY")
+    require(secret is not None, "import the Boat API key first")
+    headers = bearer(secret)
+    body = get_json(f"{BOAT_API}/sandboxes/{machine}", headers, "Boat machine read")
+    require(body.get("ok") is True, "Boat ownership or machine pin differs")
+    sandbox = body.get("sandbox")
+    stop = check_machine(identity, sandbox)
+    now = dt.datetime.now(dt.timezone.utc).timestamp()
+    live = running_until(sandbox) > now
+    archived = (sandbox.get("state") == "archived" or
+                (sandbox.get("state") == "stopped" and stop and stop["status"] == "completed"
+                 and sandbox.get("archiveAfter") is None))
+    archived = archived and sandbox["snapshotAvailable"] and 0 < timestamp(sandbox.get("stoppedAt")) <= now
+    allowed = {"running": live, "start": archived, "archived": archived, "activate": live or archived}
+    require(allowed[purpose], "Boat machine is outside the required stable state")
+    if purpose != "archived":
+        check_capacity(get_json(BOAT_API + "/limits", headers, "Boat limits read"), now, not live)
+    return {"machine": "running" if live else "archived"}
+
+
+def readiness(state):
+    keys = state["keys"]
+    require(state.get("environment") and "BOAT_PORT_AUTH" in keys, "pin the environment and import the port first")
+    origin = state["identity"]["BOAT_ORIGIN"]
+    body = get_json(origin + "/_t3/ready", {
+        "Cookie": "_port_auth=" + keys["BOAT_PORT_AUTH"],
+        "X-T3-Boat-Runtime": keys["RUNTIME_TOKEN"],
+    }, "private runtime")
+    require(body == {"ok": True, "environmentId": state["environment"], "version": "0.1.18"}
+            and body["ok"] is True, "runtime identity or version differs")
+
+
+def utc_millis(seconds):
+    instant = dt.datetime.fromtimestamp(seconds, dt.timezone.utc)
+    return instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def trial_read(command, argument):
+    result = subprocess.run(["boat", "--org", "personal", "--no-update", command, argument, "--json"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=15, check=False)
+    require(result.returncode == 0, "Boat CLI read failed")
+    body = decode(result.stdout)
+    # Unlike REST, the CLI can omit ok. Never infer success from a partial error response.
+    kind = "sandbox.info" if command == "info" else "limits.info"
+    require(isinstance(body, dict) and body.get("ok", True) is True
+            and not body.keys() & {"error", "errors", "success"}
+            and body.get("type", kind) == kind, "unexpected Boat CLI response")
+    return body
+
+
+def trial_bundle(root, state, holds):
+    identity = state["identity"]
+    machine = identity["BOAT_MACHINE_ID"]
+    require(holds.is_absolute(), "use an absolute trial hold list")
+    if "trialUntil" not in state:
+        require(not any(os.path.lexists(root / name) for name in ("edge", "secrets.json", "secrets-next.json")),
+                "trial requires fresh installation outputs")
+    check_holds(holds, machine)
+    info = trial_read("info", machine)
+    require(info.keys() - {"ok", "type"} == {"sandbox"}, "unexpected Boat CLI info wrapper")
+    sandbox = info["sandbox"]
+    stop = check_machine(identity, sandbox)
+    require(isinstance(sandbox.get("subdomain"), str) and sandbox.get("snapshots") is True
+            and sandbox.get("health") == "ok"
+            and all(sandbox.get(field) is None for field in
+                    ("error", "healthReason", "healthCode", "degradedSince", "stoppedAt"))
+            and (not stop or stop["status"] != "failed"),
+            "trial machine health unconfirmed")
+    expires = running_until(sandbox)
+    now = dt.datetime.now(dt.timezone.utc).timestamp()
+    require(expires > now, "trial requires a running Boat lease")
+    limits = trial_read("limits", "--all")
+    check_included(limits, now, math.ceil(expires - now), ("fail", "wallet"))
+    require(expires > dt.datetime.now(dt.timezone.utc).timestamp(), "trial lease expired")
+    readiness(state)
+    check_holds(holds, machine)
+
+    # Pin before publishing either file so interruption cannot buy another window.
+    now = dt.datetime.now(dt.timezone.utc).timestamp()
+    latest = min(expires, now + 1800)
+    until = state.setdefault("trialUntil", utc_millis(latest))
+    require(now < timestamp(until) <= latest, "trial expired or lease shortened")
+    save(root, state)
+    bundle(root, state)
+
+
+def verify_gateway(state, selected, rejected=None):
+    status = control({**state, "keys": selected})
+    require(status["paused"], "Worker must stay paused")
+    base = state["identity"]["PUBLIC_ORIGIN"]
+    if rejected is not None:
+        code, _ = exchange(base + "/_t3/operator/status", bearer(rejected["OPERATOR_KEY"]))
+        require(code == 401, "previous operator key rejection unconfirmed")
+    for keys, expected in ((selected, 303), (rejected, 401)):
+        if keys is None:
+            continue
+        status, headers = exchange(base + "/_t3/login", {
+            "Origin": base, "Content-Type": "application/x-www-form-urlencoded",
+        }, "POST", parse.urlencode({"key": keys["OWNER_KEY"]}).encode(), json_response=False)
+        require(status == expected, "owner key change unconfirmed")
+        if expected == 303:
+            require(headers.get("Location") == "/" and
+                    headers.get("Set-Cookie", "").startswith("__Host-t3-boat="), "owner session unconfirmed")
+
+
+def rotate(args, root, state):
+    rotation = state.get("rotation")
+    require(matches(ID, args.id), "invalid rotation ID")
+    previous_result = state.get("finishedRotations", {}).get(args.id)
+    if previous_result is not None:
+        require(args.command == "rotate-stage" or previous_result == ("cancelled" if args.rollback else "active"),
+                "rotation already completed with a different result")
+        if rotation["id"] == args.id:
+            finish_rotation_files(root, state)
+        return {"rotation": previous_result}
+    if args.command == "rotate-stage":
+        secret = boat_key(args.boat_key_file) if args.boat_key_file else state["keys"].get("BOAT_API_KEY")
+        require("BOAT_PORT_AUTH" in state["keys"] and state.get("environment"), "complete setup before rotating")
+        if rotation and rotation["result"] == "pending":
+            require(rotation["id"] == args.id and secret == rotation["keys"]["BOAT_API_KEY"],
+                    "another credential change is pending")
+        else:
+            require(control(state)["paused"], "pause the Worker before rotating")
+            boat_check(state, args.holds, "archived", secret)
+            rotation = {"id": args.id, "result": "pending",
+                        "keys": {**state["keys"], **new_keys(), "BOAT_API_KEY": secret}}
+            state["rotation"] = rotation
+            save(root, state)
+        write_private(root / "secrets-next.json", json_bytes(rotation["keys"]), replace=True)
+    else:
+        require(rotation and rotation["id"] == args.id and rotation["result"] == "pending",
+                "no matching rotation is pending")
+        old, new = state["keys"], rotation["keys"]
+        selected, rejected = (old, new) if args.rollback else (new, old)
+        boat_check(state, args.holds, "archived", selected["BOAT_API_KEY"])
+        verify_gateway(state, selected, rejected)
+        state["keys"] = selected
+        state["rotation"] = {"id": args.id, "result": "cancelled" if args.rollback else "active"}
+        state.setdefault("finishedRotations", {})[args.id] = state["rotation"]["result"]
+        save(root, state)
+        finish_rotation_files(root, state)
+    return {"rotation": state["rotation"]["result"]}
+
+
+def finish_rotation_files(root, state):
+    gateway_files(root, state)
+    (root / "secrets-next.json").unlink(missing_ok=True)
+    sync_dir(root)
+
+
+def receipt(value):
+    require(isinstance(value, dict) and set(value) == {"generation", "parentSha256", "sha256", "bytes"}
+            and integer(value["generation"], 1, 2**64 - 1) and integer(value["bytes"], 1, 2**64 - 1)
+            and matches(SHA, value["sha256"])
+            and (value["parentSha256"] is None if value["generation"] == 1 else matches(SHA, value["parentSha256"])),
+            "invalid vault receipt")
+    return value
+
+
+def backup(args, root, state):
+    environment = state.get("environment")
+    require(environment is not None, "pin the environment before accepting a backup")
+    path = root / "backup.json"
+    try:
+        accepted = decode(read_private(path))
+    except FileNotFoundError:
+        accepted = None
+    require(args.data_root.is_absolute() and args.data_root == args.data_root.resolve(),
+            "use the canonical absolute data path")
+    data_root = str(args.data_root)
+    if accepted is not None:
+        require(accepted["environmentId"] == environment and accepted["dataRoot"] == data_root,
+                "backup belongs to a different environment or data root")
+    previous = receipt(accepted["receipt"]) if accepted is not None else None
+    if args.command == "export":
+        candidate = receipt(decode(read_private(args.receipt)))
+        if candidate != previous:
+            require(candidate["generation"] == (previous["generation"] + 1 if previous else 1)
+                    and candidate["parentSha256"] == (previous["sha256"] if previous else None),
+                    "backup generation or parent differs from the accepted pin")
+    else:
+        require(previous is not None, "no accepted backup")
+        candidate = previous
+    require(args.vault_dir.is_absolute() and args.key.is_absolute() and args.vault_cli.is_absolute(),
+            "use absolute vault, identity and executable paths")
+    private_dir(args.vault_dir)
+    require(os.path.commonpath((root, args.vault_dir.resolve())) not in (str(root), str(args.vault_dir.resolve())),
+            "keep the accepted pin and archive directory separate")
+    generation = str(candidate["generation"])
+    with os.fdopen(private_file(args.vault_dir / (generation + ".tar.age"), 0o400), "rb") as artifact:
+        before = os.fstat(artifact.fileno())
+        require(before.st_size == candidate["bytes"], "vault artifact size differs")
+        result = subprocess.run([
+            str(args.vault_cli), "verify", "--data-root", data_root, "--vault-dir", str(args.vault_dir),
+            "--key", str(args.key), "--generation", generation, "--sha256", candidate["sha256"],
+            "--max-bytes", str(candidate["bytes"]), "--expect-environment", environment,
+        ], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+        require(result.returncode == 0 and receipt(decode(result.stdout)) == candidate, "vault verification failed")
+        after = (args.vault_dir / (generation + ".tar.age")).lstat()
+        fields = ("st_dev", "st_ino", "st_ctime_ns", "st_mtime_ns", "st_size", "st_nlink")
+        require(all(getattr(before, field) == getattr(after, field) for field in fields),
+                "vault artifact changed during verification")
+        os.fsync(artifact.fileno())
+        sync_dir(args.vault_dir)
+        if args.command == "export":
+            write_private(path, json_bytes({"environmentId": environment, "dataRoot": data_root,
+                                           "receipt": candidate}), replace=True)
+    return candidate
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Invalid("invalid arguments; use --help")
+
+
+def arguments():
+    parser = Parser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--state", required=True, type=Path, help="absolute private installation directory")
+    commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init", allow_abbrev=False, help="pin installation coordinates and stage runtime.json")
+    for name in ("origin", "subdomain", "machine", "worker", "account"):
+        init.add_argument("--" + name, required=True)
+    init.add_argument("--size", choices=("small", "default"), required=True)
+    init.add_argument("--disposable-workers-dev", metavar="ACCOUNT_LABEL",
+                      help="accept only https://WORKER.ACCOUNT_LABEL.workers.dev for a disposable test")
+    init.add_argument("--expect-environment", type=Path, help="private source environment-id for replacement")
+    for command in ("pin", "boat-key", "port-import"):
+        commands.add_parser(command).add_argument("file", type=Path)
+    for command in ("dry-run", "bundle", "ready", "status", "pause"):
+        commands.add_parser(command)
+    commands.add_parser("wake-status")
+    for command in ("wake-set", "wake-cancel"):
+        sub = commands.add_parser(command, allow_abbrev=False)
+        sub.add_argument("--revision", action="append", required=True, metavar="N")
+        if command == "wake-set":
+            sub.add_argument("utc", metavar="UTC")
+            sub.add_argument("--holds", required=True, type=Path)
+    gate = commands.add_parser("boat-check")
+    gate.add_argument("purpose", choices=("running", "start", "archived", "activate"))
+    for command in ("trial-bundle", "unpause", "rotate-stage", "rotate-finish"):
+        sub = commands.add_parser(command)
+        sub.add_argument("--holds", required=True, type=Path)
+        if command.startswith("rotate-"):
+            sub.add_argument("--id", required=True)
+            if command == "rotate-stage":
+                sub.add_argument("--boat-key-file", type=Path)
+            else:
+                sub.add_argument("--rollback", action="store_true")
+    gate.add_argument("--holds", required=True, type=Path)
+    for command in ("export", "verify-backup"):
+        sub = commands.add_parser(command)
+        for name in ("vault-cli", "vault-dir", "key"):
+            sub.add_argument("--" + name, type=Path, required=True)
+        sub.add_argument("--data-root", type=Path, default=Path("/srv/t3-boat/data"))
+        if command == "export":
+            sub.add_argument("--receipt", type=Path, required=True)
+    return parser.parse_args()
+
+
+def run(args, root):
+    journal = root / "installation.json"
+    try:
+        state = decode(read_private(journal))
+    except FileNotFoundError:
+        state = None
+    command = args.command
+    if command == "init":
+        identity = initialize(args)
+        check_identity(identity)
+        if state is None:
+            state = {"schema": 1, "identity": identity,
+                     "keys": {**new_keys(), "RUNTIME_TOKEN": secrets.token_urlsafe(32)}}
+            save(root, state)
+        require(state["identity"] == identity, "installation coordinates are already pinned")
+    require(state is not None and state["schema"] == 1, "initialize the installation first")
+    identity, keys = state["identity"], state["keys"]
+    check_identity(identity)
+    environment = state.get("environment")
+    require(environment is None or (valid_environment(environment) and identity["expected"] in (None, environment)),
+            "environment ID differs from the pin")
+    names = (*GATEWAY_KEYS, "RUNTIME_TOKEN")
+    require(all(matches(TOKEN, keys.get(key)) for key in names) and len({keys[key] for key in names}) == 4
+            and ("BOAT_API_KEY" not in keys or matches(r"boat_[!-~]{1,2043}", keys["BOAT_API_KEY"]))
+            and ("BOAT_PORT_AUTH" not in keys or matches(PORT_TOKEN, keys["BOAT_PORT_AUTH"])),
+            "invalid private key state")
+    trial = "trialUntil" in state
+    if trial or command == "trial-bundle":
+        require("workers_dev_subdomain" in identity and identity["expected"] is None and environment
+                and set(keys) == {*names, "BOAT_PORT_AUTH"}
+                and "rotation" not in state and "finishedRotations" not in state,
+                "trial requires fresh disposable state, pin and private port without a Boat API key")
+    if trial:
+        until = timestamp(state["trialUntil"])
+        require(until > 0 and utc_millis(until) == state["trialUntil"], "invalid trial deadline")
+        if command in ("status", "pause"):
+            return control(state, command)
+        require(command in ("trial-bundle", "dry-run", "ready"), "command unavailable for trial installations")
+        if command == "trial-bundle":
+            require(until > dt.datetime.now(dt.timezone.utc).timestamp(), "trial expired")
+    if command == "init":
+        write_private(root / "runtime.json", json_bytes({
+            "publicOrigin": identity["PUBLIC_ORIGIN"], "boatOrigin": identity["BOAT_ORIGIN"],
+            "runtimeToken": keys["RUNTIME_TOKEN"],
+        }))
+        gateway_files(root, state)
+    elif command == "pin":
+        value = pin(args.file)
+        require(identity["expected"] in (None, value) and state.get("environment") in (None, value),
+                "environment ID differs from the pin")
+        state["environment"] = value
+        save(root, state)
+        write_private(root / "environment-id", (value + "\n").encode())
+    elif command in ("boat-key", "port-import"):
+        name = "BOAT_API_KEY" if command == "boat-key" else "BOAT_PORT_AUTH"
+        value = boat_key(args.file) if command == "boat-key" else port_auth(args.file, identity)
+        require(keys.get(name) in (None, value), "Boat credential already pinned")
+        keys[name] = value
+        save(root, state)
+    elif command == "dry-run":
+        return {"pinned": bool(state.get("environment")), "boatKey": "BOAT_API_KEY" in keys,
+                "privatePort": "BOAT_PORT_AUTH" in keys, "rotation": state.get("rotation", {}).get("result")}
+    elif command == "bundle":
+        bundle(root, state)
+    elif command == "trial-bundle":
+        trial_bundle(root, state, args.holds)
+    elif command == "ready":
+        readiness(state)
+    elif command == "boat-check":
+        return boat_check(state, args.holds, args.purpose)
+    elif command in ("status", "pause", "unpause", "wake-status", "wake-set", "wake-cancel"):
+        require(state.get("environment") and {"BOAT_API_KEY", "BOAT_PORT_AUTH"} <= keys.keys(),
+                "complete setup before operating the Worker")
+        if command == "unpause" or command.startswith("wake-"):
+            require(state.get("rotation", {}).get("result") != "pending", "finish credential rotation first")
+        if command.startswith("wake-"):
+            return wake(state, args)
+        return control(state, command, holds=getattr(args, "holds", None))
+    elif command in ("rotate-stage", "rotate-finish"):
+        return rotate(args, root, state)
+    elif command in ("export", "verify-backup"):
+        return backup(args, root, state)
+    return {}
+
+
+def main():
+    os.umask(0o077)
+    try:
+        args = arguments()
+        create = args.command == "init"
+        root = state_dir(args.state, create)
+        flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+        with os.fdopen(private_file(root / ".lock", flags=flags), "rb") as guard:
+            fcntl.flock(guard, fcntl.LOCK_SH if args.command == "dry-run" else fcntl.LOCK_EX)
+            result = run(args, root)
+        print(json.dumps({"ok": True, **result}, sort_keys=True, separators=(",", ":")))
+    except Invalid as exc:
+        print(f"t3-boat-op: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, EOFError,
+            subprocess.SubprocessError):
+        print("t3-boat-op: private state, input, or I/O failed", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("t3-boat-op: interrupted; reconcile before retrying", file=sys.stderr)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

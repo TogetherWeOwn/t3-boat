@@ -1,0 +1,28 @@
+[Unit]
+Description=Optional T3 Boat files mount
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/cache/t3-boat-files
+
+[Service]
+Type=notify
+User=t3-files
+Group=t3-files
+UMask=0077
+EnvironmentFile=/etc/t3-boat-files/mount.env
+RuntimeDirectory=t3-boat-files
+RuntimeDirectoryMode=0700
+ExecStartPre=+/usr/local/libexec/t3-boat-files-check preflight
+ExecStart=/usr/bin/rclone mount files:${BUCKET} /srv/t3-boat-files/mount \
+  --config /etc/t3-boat-files/private/rclone.conf --devname t3-boat-files \
+  --allow-other --default-permissions --uid ${APP_UID} --dir-perms 0700 --file-perms 0600 \
+  --cache-dir /var/cache/t3-boat-files --vfs-cache-mode full --vfs-cache-max-size 8G \
+  --vfs-cache-min-free-space 1G --vfs-cache-max-age 6h --vfs-cache-poll-interval 10s \
+  --vfs-write-back 5s --poll-interval 0 --buffer-size 4M --transfers 2 \
+  --rc --rc-addr unix:///run/t3-boat-files/rc.sock --rc-no-auth --log-level ERROR
+# Keep the daemon available to drain if registration fails. The guard vetoes
+# any generation that was not recorded successfully.
+ExecStartPost=-+/usr/local/libexec/t3-boat-files-check record
+TimeoutStartSec=90
+TimeoutStopSec=90
+Restart=no

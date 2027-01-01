@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+shopt -s nullglob
+manifests=(product/*/Cargo.toml)
+if [[ -f product/vault/Cargo.toml && ( ! -f scripts/test-operator || ! -x scripts/test-operator ) ]]; then
+    echo 'Vault checks require executable scripts/test-operator.' >&2
+    exit 1
+fi
+scripts/check-probes
+
+scratch=$(mktemp -d /tmp/t3-product.XXXXXXXX)
+trap 'rm -rf -- "$scratch"' EXIT
+
+for manifest in "${manifests[@]}"; do
+    package=${manifest%/*}
+    lockfile=$package/Cargo.lock
+    if [[ ! -f $lockfile ]]; then
+        printf 'Missing lockfile %s for %s\n' "$lockfile" "$manifest" >&2
+        exit 1
+    fi
+    # An extracted archive may sit inside an unrelated checkout.
+    if [[ -e .git || -L .git ]] && ! git --git-dir=.git cat-file -e "HEAD:$lockfile" 2>/dev/null; then
+        printf 'Missing committed lockfile for %s\n' "$manifest" >&2
+        exit 1
+    fi
+
+    printf 'Checking Rust package %s\n' "$package"
+    (
+        cd -- "$package"
+        export CARGO_TARGET_DIR="$scratch/${package##*/}-target"
+        cargo fmt --all -- --check
+        cargo test --locked
+        cargo clippy --locked --all-targets -- -D warnings
+        if [[ $package == product/vault ]]; then
+            cargo build --locked --bin t3-boat-vault
+        fi
+    )
+done
+
+browser_test=product/acceptance/browser/browser.test.mjs
+if [[ -f product/edge/package.json || -f $browser_test ]]; then
+    if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)'; then
+        echo 'Edge and browser checks require Node 22 or newer.' >&2
+        exit 1
+    fi
+fi
+
+if [[ -f $browser_test ]]; then
+    printf 'Running %s\n' "$browser_test"
+    node --test "$browser_test"
+fi
+
+if [[ -f product/edge/package.json ]]; then
+    printf 'Checking Node package product/edge\n'
+    mkdir -- "$scratch/edge"
+    tar -C product/edge --exclude=node_modules -cf - . | tar -C "$scratch/edge" -xf -
+    (
+        cd -- "$scratch/edge"
+        export npm_config_cache="$scratch/npm-cache" npm_config_audit=false npm_config_fund=false
+        npm ci --ignore-scripts
+        npm test
+    )
+fi
+
+unset T3_OPERATOR_VAULT T3_OPERATOR_WRANGLER
+for suite in scripts/test-*; do
+    if [[ -f $suite && -x $suite ]]; then
+        printf 'Running %s\n' "$suite"
+        if [[ $suite == scripts/test-operator && -f product/vault/Cargo.toml ]]; then
+            T3_OPERATOR_VAULT="$scratch/vault-target/debug/t3-boat-vault" "$suite"
+        else
+            "$suite"
+        fi
+    fi
+done

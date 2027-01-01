@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+ulimit -c 0
+exec node "$(dirname -- "$0")/../product/acceptance/browser/main.mjs" "$@"

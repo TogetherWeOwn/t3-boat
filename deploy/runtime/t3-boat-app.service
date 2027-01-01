@@ -1,0 +1,30 @@
+[Unit]
+Description=T3 Code on Boat (stock v0.1.18)
+
+[Service]
+Type=exec
+User=t3-app
+Group=t3-app
+WorkingDirectory=/srv/t3-boat/data/projects
+Environment=HOME=/srv/t3-boat/data
+Environment=T3CODE_HOME=/srv/t3-boat/data/.t3
+Environment=T3CODE_LAN=false
+ExecStart=/opt/t3-boat/t3-0.1.18/t3 serve --mode web --host 127.0.0.1 --port 3773
+# Stock serve prints a one-time pairing link to stdout. Mint owner links separately.
+StandardOutput=null
+StandardError=journal
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/t3-boat/data
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
