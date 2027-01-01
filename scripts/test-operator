@@ -278,6 +278,27 @@ machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
         self.op("port-import", private(self.port, {**self.port_receipt, "url": url + "changed"}), ok=False)
         self.assertEqual(journal.read_bytes(), pinned)
 
+    def test_port_import_boat_1_0_211(self):
+        self.op("init", *self.coordinates)
+        token = "a" * 64
+        receipt = {**self.port_receipt, "title": None, "url": BOAT + "?_token=" + token + "&_generation=1"}
+        self.op("port-import", private(self.port, receipt))
+        journal = self.state / "installation.json"
+        pinned = journal.read_bytes()
+        self.assertEqual(json.loads(pinned)["keys"]["BOAT_PORT_AUTH"], token)
+        for title in (NOISE, "", None):
+            self.op("port-import", private(self.port, {**receipt, "title": title}))
+            self.assertEqual(journal.read_bytes(), pinned)
+
+        invalid = [{**receipt, "title": value} for value in (False, 0, [], {})]
+        invalid.append({**receipt, "extra": NOISE})
+        invalid.append(json.dumps(receipt)[:-1] + ', "title": null}')
+        for field in self.port_receipt:
+            invalid.append({k: v for k, v in receipt.items() if k != field})
+        for bad in invalid:
+            self.op("port-import", private(self.port, bad), ok=False)
+            self.assertEqual(journal.read_bytes(), pinned)
+
     def test_port_import_encoded_token(self):
         self.op("init", *self.coordinates)
         url = self.port_receipt["url"] + "%2B%2F%3D"

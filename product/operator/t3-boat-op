@@ -257,7 +257,8 @@ def boat_key(path):
 def port_auth(path, identity):
     receipt = decode(read_private(path))
     require(isinstance(receipt, dict)
-            and receipt.keys() == {"sandboxId", "port", "access", "isProtected", "localhost", "url"}
+            and receipt.keys() - {"title"} == {"sandboxId", "port", "access", "isProtected", "localhost", "url"}
+            and (receipt.get("title") is None or isinstance(receipt["title"], str))
             and receipt["sandboxId"] == identity["BOAT_MACHINE_ID"]
             and type(receipt["port"]) is int and receipt["port"] == 8787
             and receipt["access"] == "private" and receipt["isProtected"] is True
