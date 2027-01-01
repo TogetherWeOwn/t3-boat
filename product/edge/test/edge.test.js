@@ -36,7 +36,8 @@ const limits = () => ({
   starts: { minute: { remaining: 3 }, hour: { remaining: 5 }, day: { remaining: 20 } },
 });
 
-async function harness(t) {
+async function harness(t, initial = bindings) {
+  const origin = initial.PUBLIC_ORIGIN;
   const persist = await mkdtemp(join(tmpdir(), "t3-edge-test-"));
   const machine = {
     id: bindings.BOAT_MACHINE_ID, team: null, access: "owner", subdomain: "synthetic",
@@ -93,16 +94,17 @@ async function harness(t) {
         assert.equal(record.headers["x-t3-boat-runtime"], bindings.RUNTIME_TOKEN);
         assert.equal(record.headers.origin, undefined);
         assert.equal(record.headers.authorization, undefined);
+        if (h.delayReady) await h.delayReady.promise;
         reply = { status: h.readyStatus, json: readiness };
       } else {
-        reply = h.app?.(record) ?? { body: "app " + url.pathname + url.search };
+        reply = await h.app?.(record) ?? { body: "app " + url.pathname + url.search };
       }
     }
     assert.ok(reply, `${record.method} ${record.url}`);
     return Response.json(reply);
   };
   let mf;
-  h.restart = async (overrides = {}) => {
+  h.restart = async (settings = initial) => {
     if (mf) await mf.dispose();
     mf = new Miniflare({
       durableObjectsPersist: persist,
@@ -112,7 +114,7 @@ async function harness(t) {
             ...["worker", "lifecycle", "boat", "protocol", "pages", "proxy"].map(name =>
               ({ type: "ESModule", path: `src/${name}.js` }))],
           modulesRoot: root, compatibilityDate: "2026-01-07",
-          bindings: { ...bindings, ...overrides }, outboundService: "upstream",
+          bindings: settings, outboundService: "upstream",
           durableObjects: { INSTALLATION: { className: "Installation", useSQLite: true } },
         },
         {
@@ -128,15 +130,15 @@ async function harness(t) {
     await rm(persist, { recursive: true, force: true });
   });
   await h.restart();
-  h.request = async (path, init = {}) => {
+  h.request = async (path, init = {}, requestOrigin = origin) => {
     if (init.headers?.["sec-fetch-mode"] !== "navigate") {
-      return mf.dispatchFetch(bindings.PUBLIC_ORIGIN + path, { redirect: "manual", ...init });
+      return mf.dispatchFetch(requestOrigin + path, { redirect: "manual", ...init });
     }
     // Undici's fetch always emits its own Sec-Fetch-Mode. Send the browser headers over HTTP.
     const local = new URL(path, await mf.ready);
     return new Promise((resolve, reject) => {
       const request = httpRequest(local, {
-        headers: { ...init.headers, "MF-Original-URL": bindings.PUBLIC_ORIGIN + path },
+        headers: { ...init.headers, "MF-Original-URL": requestOrigin + path },
       }, response => {
         const headers = [];
         for (let i = 0; i < response.rawHeaders.length; i += 2) {
@@ -150,7 +152,7 @@ async function harness(t) {
   };
   h.login = async (next = "/", key = bindings.OWNER_KEY) => {
     const response = await h.request("/_t3/login", {
-      method: "POST", headers: { origin: bindings.PUBLIC_ORIGIN, "content-type": "application/x-www-form-urlencoded" },
+      method: "POST", headers: { origin, "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ key, next }).toString(),
     });
     const cookie = response.headers.get("set-cookie")?.split(";", 1)[0];
@@ -511,7 +513,7 @@ test("pause takes effect during a limits read and persists, and no operator requ
   h.limits.keepGoing.enabled = true;
   assert.match(await (await h.request("/", requestAs(cookie, doc))).text(), /included capacity/);
   assert.equal(h.path(sandbox + "/resume", "POST").length, 0);
-  await h.restart({ ENVIRONMENT_ID: "a-different-environment" });
+  await h.restart({ ...bindings, ENVIRONMENT_ID: "a-different-environment" });
   assert.equal((await h.operator("status")).status, 503);
 });
 
@@ -941,4 +943,287 @@ test("a real renewal alarm rearms the wake", { timeout: 12_000 }, async t => {
   assert.deepEqual((await h.wake()).alarm, { at: Date.parse(later), state: "confirmed" });
   assert.equal(h.path(sandbox, "PATCH").length, 1);
   assert.equal(h.path(sandbox + "/resume", "POST").length, 0);
+});
+
+const trialOrigin = "https://t3-trial.fixture.workers.dev";
+function trialSettings(duration = 600_000) {
+  const { BOAT_API_KEY, ...rest } = bindings;
+  return { ...rest, PUBLIC_ORIGIN: trialOrigin, BOAT_TRIAL_UNTIL: iso(duration) };
+}
+
+async function trialHarness(t, settings = trialSettings()) {
+  const h = await harness(t, settings);
+  t.after(() => assert.deepEqual(h.trace.filter(r => new URL(r.url).origin !== bindings.BOAT_ORIGIN), []));
+  return h;
+}
+
+test("trial requires an exclusive canonical deadline, workers.dev origin and all normal runtime pins", () => {
+  const env = trialSettings();
+  const automatic = { ...bindings, PUBLIC_ORIGIN: trialOrigin };
+  assert.equal(config(automatic).pin, JSON.stringify([trialOrigin, env.BOAT_ORIGIN, env.BOAT_MACHINE_ID,
+    env.BOAT_MACHINE_SIZE, env.ENVIRONMENT_ID]));
+  for (const key of Object.keys(env)) {
+    const incomplete = { ...env };
+    delete incomplete[key];
+    assert.throws(() => config(incomplete), key);
+  }
+  for (const value of [undefined, null, "", bindings.BOAT_API_KEY]) {
+    assert.throws(() => config({ ...env, BOAT_API_KEY: value }));
+  }
+  for (const value of [undefined, null, 0, true, "", " ", Date.now(), [iso(1000)], iso(1_810_000),
+    "2024-02-31T00:00:00.000Z", "2024-01-02T00:00:00Z", "2024-01-02T00:00:00.000+00:00",
+    "2024-01-02T00:00:00.000Z\n", "2024-01-02T24:00:00.000Z"]) {
+    assert.throws(() => config({ ...env, BOAT_TRIAL_UNTIL: value }));
+    assert.throws(() => config({ ...automatic, BOAT_TRIAL_UNTIL: value }));
+  }
+  for (const origin of [bindings.PUBLIC_ORIGIN, "https://fixture.workers.dev", "https://a.b.c.workers.dev",
+    "https://-a.b.workers.dev", "https://a.b-.workers.dev", "https://a.b.workers.dev.example",
+    trialOrigin + "/", trialOrigin + ":443", trialOrigin.replace("https:", "http:")]) {
+    assert.throws(() => config({ ...env, PUBLIC_ORIGIN: origin }), origin);
+  }
+  for (const key of Object.keys(env)) assert.throws(() => config({ ...env, [key]: [env[key]] }), key);
+  assert.throws(() => config({ ...env, OWNER_KEY: env.OPERATOR_KEY }));
+  assert.throws(() => config({ ...env, BOAT_ORIGIN: "https://boat.dev" }));
+  assert.notEqual(config(env).pin, config(automatic).pin);
+  assert.notEqual(config(env).pin, config(trialSettings(300_000)).pin);
+  assert.doesNotThrow(() => config(trialSettings(1_800_000)));
+});
+
+test("trial misconfiguration blocks login and operator access without falling back to automatic mode", async t => {
+  const settings = trialSettings();
+  const h = await trialHarness(t, settings);
+  const { BOAT_TRIAL_UNTIL, ...neither } = settings;
+  for (const invalid of [neither, { ...settings, BOAT_API_KEY: bindings.BOAT_API_KEY },
+    { ...settings, BOAT_API_KEY: "" }, { ...settings, BOAT_TRIAL_UNTIL: iso(3_600_000) }]) {
+    await h.restart(invalid);
+    assert.equal((await h.login()).response.status, 503);
+    assert.equal((await h.operator("status")).status, 503);
+  }
+  assert.deepEqual(h.trace, []);
+});
+
+test("trial login, local controls and repeated stock pairing visits never reach the provider", async t => {
+  const settings = trialSettings();
+  const h = await trialHarness(t, settings);
+  const target = "/pair?host=owner%2Etest";
+  assert.deepEqual(await (await h.request("/_t3/status")).json(), { ok: true });
+  const page = await h.request(target, { headers: doc });
+  assert.match(await page.text(), /name="next" value="\/pair\?host=owner%2Etest"/);
+  assert.equal((await h.request("/api")).status, 401);
+  assert.equal((await h.request("/ws", { headers: { upgrade: "websocket" } })).status, 401);
+  assert.equal((await h.login(target, token(9))).response.status, 401);
+  assert.equal((await h.request("/_t3/login", { method: "POST", headers: { origin: bindings.PUBLIC_ORIGIN } })).status, 403);
+  const { response, cookie } = await h.login(target);
+  assert.equal(response.status, 303);
+  assert.equal(response.headers.get("location"), target);
+  const foreign = { origin: bindings.PUBLIC_ORIGIN };
+  assert.equal((await h.request("/", requestAs(cookie), "https://other.fixture.workers.dev")).status, 404);
+  assert.equal((await h.request("/", requestAs(cookie, foreign))).status, 403);
+  assert.equal((await h.request("/ws", requestAs(cookie, { ...foreign, upgrade: "websocket" }))).status, 403);
+  assert.equal((await h.request("/_t3/ready", requestAs(cookie))).status, 404);
+  assert.equal((await h.operator("pause", "POST", settings.OWNER_KEY)).status, 401);
+  const post = requestAs(cookie, { origin: trialOrigin }, { method: "POST" });
+  for (const action of ["hold", "release"]) assert.equal((await h.request("/_t3/" + action, post)).status, 409);
+  assert.equal((await h.operator("wake")).status, 409);
+  assert.equal((await h.operator("wake", "PUT")).status, 409);
+  assert.equal((await h.writeWake(0, iso(60_000))).status, 409);
+  assert.equal((await h.writeWake(0, null)).status, 409);
+  const lease = await h.request("/_t3/lease", requestAs(cookie));
+  assert.equal(lease.status, 200);
+  const html = await lease.text();
+  assert.ok(html.includes(settings.BOAT_TRIAL_UNTIL));
+  assert.match(html, /_t3\/logout/);
+  assert.doesNotMatch(html, /hold|release|starting|renewals/i);
+  assert.deepEqual(h.trace, []);
+
+  h.readiness.environmentId = "wrong";
+  assert.equal((await h.request(target, requestAs(cookie, doc))).status, 503);
+  h.readiness.environmentId = settings.ENVIRONMENT_ID;
+  h.readiness.version = "0.1.19";
+  assert.equal((await h.request("/ws", requestAs(cookie, { upgrade: "websocket" }))).status, 503);
+  h.readiness.version = "0.1.18";
+  h.readyStatus = 503;
+  const waiting = await h.request(target, requestAs(cookie, doc));
+  assert.equal(waiting.status, 503);
+  assert.doesNotMatch(await waiting.text(), /starting|getting ready|id="retry-status"/);
+  assert.deepEqual(h.trace.map(r => new URL(r.url).pathname), Array(3).fill("/_t3/ready"));
+
+  h.readyStatus = 200;
+  for (let i = 0; i < 3; i++) {
+    assert.equal(await (await h.request(target, requestAs(cookie, doc))).text(), "app " + target);
+  }
+  h.app = () => ({ cookies: ["t3_auth=native; Secure; HttpOnly"], body: "paired" });
+  const pairing = await h.request("/api/auth", requestAs(cookie + "; _port_auth=spoof", {
+    origin: trialOrigin, authorization: "Bearer native", dpop: "proof",
+  }, { method: "POST", body: "pair-once" }));
+  assert.equal(await pairing.text(), "paired");
+  assert.deepEqual(pairing.headers.getSetCookie(), ["t3_auth=native; Secure; HttpOnly"]);
+  const [record] = h.path("/api/auth", "POST");
+  assert.equal(record.body, "pair-once");
+  assert.equal(record.headers.cookie, "_port_auth=" + settings.BOAT_PORT_AUTH);
+  assert.equal(record.headers["x-t3-boat-runtime"], settings.RUNTIME_TOKEN);
+  assert.equal(record.headers.origin, settings.BOAT_ORIGIN);
+  assert.equal(record.headers.authorization, "Bearer native");
+  assert.equal(record.headers.dpop, "proof");
+  h.app = () => ({ disconnect: true });
+  const lost = await h.request("/api/mutate", requestAs(cookie, { origin: trialOrigin }, { method: "POST", body: "once" }));
+  assert.equal(lost.status, 503);
+  assert.equal(h.path("/api/mutate", "POST").length, 1);
+  assert.equal(await h.alarm(), null);
+  const count = h.trace.length;
+  assert.equal((await h.request("/_t3/logout", post)).status, 303);
+  await h.restart();
+  assert.equal((await h.request("/api", requestAs(cookie))).status, 401);
+  assert.equal(h.trace.length, count);
+});
+
+test("trial identity fences deadline edits, automatic state and old cookies across restart", async t => {
+  const settings = trialSettings();
+  const automatic = { ...bindings, PUBLIC_ORIGIN: trialOrigin };
+  const h = await trialHarness(t, settings);
+  const { cookie } = await h.login();
+  assert.equal((await h.operator("status")).status, 200);
+  for (const other of [trialSettings(900_000), automatic]) {
+    await h.restart(other);
+    assert.equal((await h.request("/api", requestAs(cookie))).status, 401);
+    assert.equal((await h.operator("status")).status, 503);
+    assert.equal((await h.request("/api", requestAs((await h.login()).cookie))).status, 503);
+  }
+  await h.restart();
+  assert.equal((await h.operator("status")).status, 200);
+  const prior = await harness(t, automatic);
+  assert.equal((await prior.operator("status")).status, 200);
+  await prior.restart(settings);
+  assert.equal((await prior.operator("status")).status, 503);
+  assert.deepEqual(prior.trace, []);
+  assert.deepEqual(h.trace, []);
+});
+
+test("expired trial refuses runtime even on cold start and keeps status, pause and lease local", async t => {
+  const settings = trialSettings(-1000);
+  const h = await trialHarness(t, settings);
+  const { cookie } = await h.login();
+  for (const headers of [doc, {}, { upgrade: "websocket" }]) {
+    assert.equal((await h.request("/", requestAs(cookie, headers))).status, 503);
+  }
+  const lease = await h.request("/_t3/lease", requestAs(cookie));
+  assert.match(await lease.text(), /trial has expired/);
+  const status = await (await h.operator("status")).json();
+  assert.deepEqual(status, { mode: "trial", phase: "expired", paused: false, ttlSeconds: 0,
+    expiresAt: Date.parse(settings.BOAT_TRIAL_UNTIL) });
+  assert.equal((await (await h.operator("pause", "POST")).json()).paused, true);
+  assert.equal((await h.operator("unpause", "POST")).status, 409);
+  assert.equal(await h.alarm(), null);
+  assert.deepEqual(h.trace, []);
+});
+
+async function trialSocket(h, cookie) {
+  const response = await h.request("/ws?ticket=native", requestAs(cookie + "; t3_auth=native", {
+    upgrade: "websocket", "sec-websocket-protocol": "t3-fixture", origin: trialOrigin,
+  }));
+  assert.equal(response.status, 101);
+  assert.equal(response.headers.get("sec-websocket-protocol"), "t3-fixture");
+  const socket = response.webSocket;
+  socket.accept();
+  return socket;
+}
+
+test("trial pause and logout fence in-flight readiness and disconnect on socket activity", { timeout: 10_000 }, async t => {
+  const h = await trialHarness(t);
+  for (const action of ["logout", "pause"]) {
+    const { cookie } = await h.login();
+    const socket = await trialSocket(h, cookie);
+    const count = h.trace.length;
+    const delayed = h.delayReady = Promise.withResolvers();
+    const request = h.request("/api/post", requestAs(cookie, { origin: trialOrigin }, { method: "POST", body: "once" }));
+    try {
+      await until(() => h.trace.length > count, "entered readiness");
+      if (action === "pause") {
+        for (let i = 0; i < 2; i++) assert.equal((await (await h.operator("pause", "POST")).json()).paused, true);
+      } else {
+        const logout = await h.request("/_t3/logout", requestAs(cookie, { origin: trialOrigin }, { method: "POST" }));
+        assert.equal(logout.status, 303);
+      }
+    } finally {
+      delayed.resolve();
+    }
+    assert.equal((await request).status, action === "logout" ? 401 : 503);
+    const closed = once(socket, "close");
+    socket.send("denied");
+    assert.equal((await closed)[0].code, 1008);
+    assert.equal(h.trace.length, count + 1);
+  }
+  await h.restart();
+  assert.equal((await h.operator("unpause", "POST")).status, 409);
+  assert.equal((await (await h.operator("status")).json()).paused, true);
+  assert.equal((await h.request("/", requestAs((await h.login()).cookie, doc))).status, 503);
+  assert.equal(h.path("/api/post", "POST").length, 0);
+  assert.equal(await h.alarm(), null);
+});
+
+test("trial cutoff ends an open HTTP stream and interrupts a pending POST without replay", { timeout: 10_000 }, async t => {
+  const settings = trialSettings(1500);
+  const h = await trialHarness(t, settings);
+  const { cookie } = await h.login();
+  h.releaseStream = Promise.withResolvers();
+  const stream = await h.request("/stream", requestAs(cookie));
+  assert.equal(stream.headers.get("x-t3-boat-lease-warning"), "Trial access expires soon");
+  const reader = stream.body.getReader();
+  assert.equal(Buffer.from((await reader.read()).value).toString(), "first\n");
+  h.app = () => h.releaseStream.promise;
+  const pending = h.request("/api/write", requestAs(cookie, { origin: trialOrigin }, { method: "POST", body: "once" }));
+  try {
+    await until(() => h.path("/api/write", "POST").length === 1, "submitted before cutoff");
+    const [response, next] = await Promise.all([pending, reader.read()]);
+    assert.equal(response.status, 503);
+    assert.equal(next.done, true);
+    assert.ok(Date.now() >= Date.parse(settings.BOAT_TRIAL_UNTIL) - 10);
+  } finally {
+    h.releaseStream.resolve({ body: "late" });
+    reader.releaseLock();
+  }
+  assert.equal(h.path("/api/write", "POST").length, 1);
+});
+
+test("trial deadline closes idle WebSockets, fences delayed readiness and refuses late upgrades", { timeout: 10_000 }, async t => {
+  const settings = trialSettings(2000);
+  const untilMs = Date.parse(settings.BOAT_TRIAL_UNTIL);
+  const h = await trialHarness(t, settings);
+  const { cookie } = await h.login();
+  const socket = await trialSocket(h, cookie);
+  const closed = once(socket, "close").then(([event]) => ({ code: event.code, at: Date.now() }));
+  const [record] = h.path("/ws");
+  assert.equal(record.headers.cookie, "t3_auth=native; _port_auth=" + bindings.BOAT_PORT_AUTH);
+  assert.equal(record.headers.origin, bindings.BOAT_ORIGIN);
+  const text = once(socket, "message");
+  socket.send("trial");
+  assert.equal((await text)[0].data, "trial");
+  const binary = once(socket, "message");
+  socket.send(Uint8Array.from([1, 2, 255]).buffer);
+  assert.deepEqual(Array.from(new Uint8Array((await binary)[0].data)), [1, 2, 255]);
+
+  const gate = Promise.withResolvers();
+  h.app = () => gate.promise;
+  const lateUpgrade = h.request("/ws", requestAs(cookie, { upgrade: "websocket", origin: trialOrigin }));
+  try {
+    await until(() => h.path("/ws").length === 2, "second upgrade dispatched before cutoff");
+    h.delayReady = gate;
+    const lateAdmission = h.request("/api/action", requestAs(cookie, { origin: trialOrigin }, { method: "POST" }));
+    await until(() => h.path("/_t3/ready").length === 3, "pending readiness before cutoff");
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, untilMs - Date.now() + 100)));
+    gate.resolve({});
+    assert.equal((await lateAdmission).status, 503);
+    assert.equal((await lateUpgrade).status, 503);
+    const end = await closed;
+    assert.equal(end.code, 1008);
+    assert.ok(Math.abs(end.at - untilMs) < 500, "idle client observed the close near the fixed deadline");
+  } finally {
+    gate.resolve({});
+  }
+  assert.equal(h.path("/api/action", "POST").length, 0);
+  const count = h.trace.length;
+  assert.equal((await h.request("/api", requestAs(cookie))).status, 503);
+  assert.equal((await h.request("/ws", requestAs(cookie, { upgrade: "websocket" }))).status, 503);
+  assert.equal(h.trace.length, count);
+  assert.equal(await h.alarm(), null);
 });

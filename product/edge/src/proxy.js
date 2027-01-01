@@ -66,7 +66,7 @@ function responseHeaders(response, target, conf) {
     conf.apiKey, conf.portAuth, conf.runtimeToken, conf.ownerKey, conf.operatorKey, conf.sessionKey,
     new URL(conf.boatOrigin).hostname,
   ];
-  const privateValue = value => privateValues.some(secret => value.includes(secret));
+  const privateValue = value => privateValues.some(secret => secret !== undefined && value.includes(secret));
   for (const [name, value] of response.headers) {
     if (reservedHeader(name) || connection.has(name) ||
         ["set-cookie", "location", "refresh", "sec-websocket-extensions", "sec-websocket-accept"].includes(name) ||
@@ -97,14 +97,16 @@ function responseHeaders(response, target, conf) {
   return headers;
 }
 
-function relay(upstream, headers, sessionExpires, activity) {
+function relay(upstream, headers, cutoff, activity, trial) {
   const [client, edge] = Object.values(new WebSocketPair());
   let closed = false;
+  const timer = trial ? setTimeout(() => close(1008), cutoff - Date.now()) : null;
   let lastActivity = Date.now();
   let checking;
   function close(code = 1011, reason = "") {
     if (closed) return;
     closed = true;
+    if (timer !== null) clearTimeout(timer);
     const allowed = code === 1000 || (code >= 1001 && code <= 1014 && ![1004, 1005, 1006].includes(code)) ||
       (code >= 3000 && code <= 4999);
     for (const socket of [edge, upstream]) {
@@ -116,13 +118,14 @@ function relay(upstream, headers, sessionExpires, activity) {
     source.addEventListener("message", event => {
       if (closed) return;
       const now = Date.now();
-      if (now >= sessionExpires) return close(1008);
+      if (now >= cutoff) return close(1008);
       const send = () => {
         if (closed) return;
+        if (Date.now() >= cutoff) return close(1008);
         try { destination.send(event.data); } catch { close(); }
       };
-      if (source === edge) {
-        if (!checking && now - lastActivity >= 30_000) {
+      if (trial || source === edge) {
+        if (!checking && (trial || now - lastActivity >= 30_000)) {
           lastActivity = now;
           checking = activity().finally(() => { checking = null; });
         }
@@ -144,22 +147,43 @@ export async function proxy(request, url, conf, expires, sessionExpires, activit
   const target = new URL(conf.boatOrigin);
   target.pathname = url.pathname;
   target.search = url.search;
+  const outbound = await requestHeaders(request, conf);
+  const trial = conf.trialUntil !== null;
+  const cutoff = trial ? Math.min(conf.trialUntil, sessionExpires) : sessionExpires;
+  const remaining = cutoff - Date.now();
+  if (trial && remaining <= 0) throw new Error("Trial access expired");
+  const controller = trial ? new AbortController() : null;
+  const timer = trial ? setTimeout(() => controller.abort(), remaining) : null;
   const response = await fetch(target, {
     method: request.method,
-    headers: await requestHeaders(request, conf),
+    headers: outbound,
     body: request.body,
     redirect: "manual",
     cache: "no-store",
+    signal: controller?.signal,
   });
   try {
+    if (trial && Date.now() >= cutoff) throw new Error("Trial access expired");
     const headers = responseHeaders(response, target, conf);
     const ttl = Math.max(0, Math.floor((expires - Date.now()) / 1000));
     headers.set("x-t3-boat-ttl-seconds", String(ttl));
-    if (ttl <= 300) headers.set("x-t3-boat-lease-warning", "Boat lease expires soon");
+    if (ttl <= 300) headers.set("x-t3-boat-lease-warning", trial ? "Trial access expires soon" : "Boat lease expires soon");
     if (response.status === 101 && response.webSocket && isUpgrade(request)) {
-      return relay(response.webSocket, headers, sessionExpires, activity);
+      // Hand the deadline to the relay so an upstream abort can't race its policy close.
+      if (trial) clearTimeout(timer);
+      return relay(response.webSocket, headers, cutoff, activity, trial);
     }
-    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    let body = response.body;
+    if (trial && body) {
+      // Aborting fetch alone doesn't stop a body already handed to the client.
+      const { readable, writable } = new TransformStream();
+      void body.pipeTo(writable, { signal: controller.signal, preventAbort: true })
+        .catch(error => controller.signal.aborted ? writable.close() : writable.abort(error))
+        .finally(() => clearTimeout(timer))
+        .catch(() => {}); // The client may already have disconnected.
+      body = readable;
+    }
+    return new Response(body, { status: response.status, statusText: response.statusText, headers });
   } catch (error) {
     void response.body?.cancel().catch(() => {});
     if (response.webSocket) {

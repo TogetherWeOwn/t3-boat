@@ -4,7 +4,21 @@ export const TTL_SECONDS = 900;
 export const TOKEN = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const BOAT_HOST = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,56}[a-z0-9])?-8787\.on\.boat\.dev$/;
+const TRIAL_HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2}workers\.dev$/;
 const encoder = new TextEncoder();
+
+function trialDeadline(env, hostname) {
+  if (!("BOAT_TRIAL_UNTIL" in env)) return null;
+  const value = env.BOAT_TRIAL_UNTIL;
+  const until = typeof value === "string" ? Date.parse(value) : NaN;
+  if ("BOAT_API_KEY" in env || !TRIAL_HOST.test(hostname) ||
+      !Number.isFinite(until) || value.length !== 24 || new Date(until).toISOString() !== value ||
+      until > Date.now() + 30 * 60_000) {
+    throw new Error("Invalid trial configuration");
+  }
+  // Expired installations still support maintenance and logout.
+  return until;
+}
 
 export function config(env) {
   const {
@@ -14,7 +28,10 @@ export function config(env) {
     SESSION_KEY: sessionKey, OPERATOR_KEY: operatorKey,
   } = env;
   const publicUrl = new URL(publicOrigin);
-  if (publicUrl.protocol !== "https:" || publicOrigin !== publicUrl.origin ||
+  const trialUntil = trialDeadline(env, publicUrl.hostname);
+  if (![boatOrigin, machineId, environmentId, portAuth, ownerKey, sessionKey, operatorKey, runtimeToken]
+        .every(value => typeof value === "string") ||
+      publicUrl.protocol !== "https:" || publicOrigin !== publicUrl.origin ||
       publicUrl.port || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(publicUrl.hostname) ||
       !/[a-z]/.test(publicUrl.hostname.split(".").at(-1)) ||
       /(?:^|\.)boat\.dev$/.test(publicUrl.hostname) ||
@@ -22,14 +39,15 @@ export function config(env) {
       !["small", "default"].includes(size) ||
       ![ownerKey, sessionKey, operatorKey, runtimeToken].every(value => TOKEN.test(value ?? "")) ||
       new Set([ownerKey, sessionKey, operatorKey, runtimeToken]).size !== 4 ||
-      !/^[!-~]{1,2048}$/.test(apiKey ?? "") ||
+      (trialUntil === null && (typeof apiKey !== "string" || !/^[!-~]{1,2048}$/.test(apiKey))) ||
       !/^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]{1,4096}$/.test(portAuth ?? "")) {
     throw new Error("Invalid installation configuration");
   }
+  const identity = [publicOrigin, boatOrigin, machineId, size, environmentId];
+  if (trialUntil !== null) identity.push("trial", env.BOAT_TRIAL_UNTIL);
   return {
     publicOrigin, boatOrigin, machineId, size, environmentId, apiKey, portAuth,
-    runtimeToken, ownerKey, sessionKey, operatorKey,
-    pin: JSON.stringify([publicOrigin, boatOrigin, machineId, size, environmentId]),
+    runtimeToken, ownerKey, sessionKey, operatorKey, trialUntil, pin: JSON.stringify(identity),
   };
 }
 
@@ -95,7 +113,8 @@ export function sessionCookie(value, maxAge = SESSION_SECONDS) {
 }
 
 function sessionPayload(conf, claims) {
-  return encoder.encode(`t3-boat-session\n${conf.publicOrigin}\n${conf.ownerKey}\n${claims}`);
+  const identity = conf.trialUntil === null ? conf.publicOrigin : conf.pin;
+  return encoder.encode(`t3-boat-session\n${identity}\n${conf.ownerKey}\n${claims}`);
 }
 
 export async function newSession(conf) {

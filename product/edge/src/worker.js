@@ -152,7 +152,7 @@ async function route(request, env) {
   if (operator) {
     const key = /^Bearer (\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
     if (!await matchesSecret(conf, key, conf.operatorKey)) return json({ error: "Unauthorized" }, 401);
-    if (operator[0] === "wake") return wakeRequest(request, call);
+    if (operator[0] === "wake") return conf.trialUntil === null ? wakeRequest(request, call) : call("wake");
     if (isUpgrade(request) || request.method !== operator[1]) return methodNotAllowed(operator[1]);
     return call(operator[0]);
   }
@@ -180,6 +180,7 @@ async function route(request, env) {
     if (!session) return unauthorized();
     const response = await call(action, session);
     if (response.status === 401) return unauthorized();
+    if (conf.trialUntil !== null && action !== "lease") return response;
     if (action !== "lease" && response.ok) return redirect(CONTROL + "lease");
     return leasePage(await response.json(), response.status);
   }
@@ -189,7 +190,11 @@ async function route(request, env) {
   const visit = document && !["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site"));
   const admission = await call("admit", session, visit);
   if (admission.status === 401) return unauthorized();
-  const { phase, expires } = await admission.json();
+  const result = await admission.json();
+  if (!admission.ok && result.mode === "trial") {
+    return document ? leasePage(result, 503) : json(UNAVAILABLE, 503);
+  }
+  const { phase, expires } = result;
   if (!admission.ok) return document ? waitingPage(phase, visit) : json(UNAVAILABLE, 503, { "retry-after": "5" });
   return proxy(request, url, conf, expires, session.expires, async () => (await call("activity", session)).ok);
 }

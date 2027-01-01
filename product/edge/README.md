@@ -4,7 +4,7 @@ An unofficial, single-owner gateway for stock T3 Code 0.1.18. Use one Worker, on
 
 ## Configuration
 
-Set these Wrangler variables and attach the Worker to the same custom domain as `PUBLIC_ORIGIN`. The shipped config disables Workers Dev and preview URLs.
+For automatic mode, leave `BOAT_TRIAL_UNTIL` absent. Set these Wrangler variables and attach the Worker to the same custom domain as `PUBLIC_ORIGIN`. The shipped config disables Workers Dev and preview URLs.
 
 | Variable | Value |
 | --- | --- |
@@ -18,6 +18,20 @@ Configure `BOAT_API_KEY` for the personal Boat account, `BOAT_PORT_AUTH` as the 
 
 The Durable Object stores the installation identity, pause, revoked gateway sessions, resume intent, lease state and any operator wake plan. Keep its namespace and binding on redeploy. A change to the pinned origins, machine ID, size or environment ID requires a deliberate new installation with a fresh namespace. A configuration mismatch blocks traffic on the old namespace.
 
+### Fixed bookmark trial
+
+Use a fresh disposable Worker, origin and SQLite namespace for a short test of login, native pairing and the stock UI on an already running private host. The owner must independently verify the machine, private port, runtime and Boat `archiveAfter` before issuing the trial.
+
+- Set `PUBLIC_ORIGIN` to exactly `https://<worker>.<account>.workers.dev` and configure the runtime for that same origin. Keep the normal machine, size, Boat origin and environment pins and the `BOAT_PORT_AUTH`, `RUNTIME_TOKEN`, `OWNER_KEY`, `OPERATOR_KEY` and `SESSION_KEY` secrets.
+- **Omit the `BOAT_API_KEY` binding entirely.** Set the plain string variable `BOAT_TRIAL_UNTIL` to one canonical UTC instant in `YYYY-MM-DDTHH:mm:ss.sssZ` format. Choose a future instant no later than either the verified `archiveAfter` or 30 minutes from issuance. The Worker rejects deadlines over 30 minutes ahead of its clock. It has no access to the issuance time or Boat lease.
+- The Worker rejects both bindings together, even with an empty API key. It also rejects configurations missing both. The exact deadline is part of the trial installation identity and gateway session signature. Changing it or switching modes on an initialized namespace fails closed.
+
+Use the normal sign-in and pairing flow below. Each authorized app request and WebSocket upgrade must pass authenticated runtime readiness. The trial never contacts the Boat control API, schedules alarms, starts the machine or extends its lease. The lease page and TTL headers describe the fixed access deadline. The host can go offline earlier.
+
+Operator status returns `mode: "trial"`, `paused`, `expiresAt` in Unix milliseconds, `ttlSeconds` and `phase` (`active`, `paused` or `expired`). Active means the access window is open. It makes no claim about host readiness. Operator pause is permanent and safe to repeat. Unpause, wake reads and writes, hold and release return 409 with valid credentials. Status, pause, lease and logout remain available after expiry.
+
+Pause and logout block new admissions and are checked on WebSocket traffic in either direction. At cutoff the gateway rejects authenticated app requests with 503, aborts pending runtime fetches, ends open HTTP streams and closes both sides of each socket, including idle connections. It cannot undo work already received by T3 or revoke a native T3 session.
+
 ### Host contract
 
 Run the Linux x64 stock release `t3-0.1.18-linux-x64.tar.gz` from `pingdotgg/t3code` at `54edf6af83e72fefa86c2977afdd762b9075101c`. Its SHA-256 is `f0e117ca1fd9319a6161db432f99db7f51ef26d59e1efdb5dd3001eab97f75b2`.
@@ -29,7 +43,7 @@ The Worker replaces any client `_port_auth` with its configured value, adds `X-T
 ## Browser access and native pairing
 
 1. Open the public bookmark, or open a T3 browser pairing link on that origin. Sign in with the gateway owner key if prompted. The gateway returns to the path and query you opened. Its form JavaScript preserves the fragment across the login redirect so a native pairing token in the fragment stays in the browser.
-2. Wait for T3 Code to load. While it starts, the gateway keeps the original URL and offers retry. An already signed-in browser coming from an external site may need to click **Retry** before the visit can start the machine.
+2. Wait for T3 Code to load. In automatic mode, the gateway keeps the original URL during startup and offers retry. An already signed-in browser coming from an external site may need to click **Retry** before the visit can start the machine.
 3. For a new browser profile, use T3's own pairing. While the machine is up, run this with the installed v0.1.18 `t3` CLI as `t3-app` on the host.
 
    ```sh
@@ -42,6 +56,8 @@ The Worker replaces any client `_port_auth` with its configured value, adds `X-T
 Ordinary app requests keep T3's cookies, bearer auth, DPoP, paths and queries. WebSockets carry native authentication, subprotocol, text and binary messages. Same-install redirects are rewritten to the bookmark. Redirects to other origins fail closed, so any T3 feature that requires an HTTP redirect off-origin may need a separate flow. The gateway session has its own 12-hour host-only, Secure, HTTP-only cookie and does not create, refresh or revoke a T3 session.
 
 ## Controls
+
+The table describes automatic mode. See [Fixed bookmark trial](#fixed-bookmark-trial) for trial restrictions and expiry behavior.
 
 | Interface | Authentication and behavior |
 | --- | --- |

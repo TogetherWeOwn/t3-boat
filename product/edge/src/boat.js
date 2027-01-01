@@ -112,24 +112,28 @@ export function boatClient(conf) {
     extend() {
       return boat(conf, sandboxPath, "PATCH", { ttlSeconds: TTL_SECONDS, extendOnly: true });
     },
-    async ready() {
-      const response = await fetch(conf.boatOrigin + "/_t3/ready", {
-        redirect: "manual",
-        signal: AbortSignal.timeout(3000),
-        headers: { ...privateHeaders(conf), accept: "application/json" },
-      });
-      if (response.status !== 200 ||
-          !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) {
-        void response.body?.cancel().catch(() => {});
-        if (response.status === 503) return false;
-        throw new Error("Unrecognized runtime response");
-      }
-      const result = JSON.parse(await boundedText(response, 1024));
-      if (result?.ok !== true || result.environmentId !== conf.environmentId ||
-          result.version !== VERSION || Object.keys(result).length !== 3) {
-        throw new Error("Runtime identity or version mismatch");
-      }
-      return true;
-    },
+    ready: () => runtimeReady(conf),
   };
+}
+
+export async function runtimeReady(conf) {
+  const timeout = conf.trialUntil === null ? 3000 : Math.min(3000, conf.trialUntil - Date.now());
+  if (timeout <= 0) return false;
+  const response = await fetch(conf.boatOrigin + "/_t3/ready", {
+    redirect: "manual",
+    signal: AbortSignal.timeout(timeout),
+    headers: { ...privateHeaders(conf), accept: "application/json" },
+  });
+  if (response.status !== 200 ||
+      !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) {
+    void response.body?.cancel().catch(() => {});
+    if (response.status === 503) return false;
+    throw new Error("Unrecognized runtime response");
+  }
+  const result = JSON.parse(await boundedText(response, 1024));
+  if (result?.ok !== true || result.environmentId !== conf.environmentId ||
+      result.version !== VERSION || Object.keys(result).length !== 3) {
+    throw new Error("Runtime identity or version mismatch");
+  }
+  return true;
 }

@@ -1,4 +1,4 @@
-import { boatClient, validStop } from "./boat.js";
+import { boatClient, runtimeReady, validStop } from "./boat.js";
 import { config, json } from "./protocol.js";
 
 const MINUTE = 60_000;
@@ -24,12 +24,15 @@ export class Installation {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.conf = config(env);
-    this.boat = boatClient(this.conf);
+    const trial = this.conf.trialUntil !== null;
+    if (!trial) this.boat = boatClient(this.conf);
     this.sql = ctx.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS installation (id INTEGER PRIMARY KEY, state TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS revoked (id TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
     const row = Array.from(this.sql.exec("SELECT state FROM installation WHERE id = 1"))[0];
-    this.state = row ? JSON.parse(row.state) : {
+    if (row) this.state = JSON.parse(row.state);
+    else if (trial) this.state = { pin: this.conf.pin, paused: false };
+    else this.state = {
       pin: this.conf.pin, paused: false, generation: 0, phase: "unknown",
       observedAt: null, expires: null, resume: null, extension: null, renewal: "idle",
       autoUntil: 0, activityUntil: 0, holdUntil: 0,
@@ -338,6 +341,7 @@ export class Installation {
   }
 
   async alarm(info) {
+    if (this.conf.trialUntil !== null) return;
     const work = await this.ctx.blockConcurrencyWhile(async () => {
       // During delivery getAlarm() is null, unless a newer alarm was already set.
       if (this.state.paused || await this.ctx.storage.getAlarm() !== null) return null;
@@ -368,8 +372,48 @@ export class Installation {
     }
   }
 
+  trialStatus() {
+    const expiresAt = this.conf.trialUntil;
+    const paused = this.state.paused;
+    const remaining = expiresAt - Date.now();
+    return {
+      mode: "trial", paused, expiresAt, ttlSeconds: Math.max(0, Math.floor(remaining / 1000)),
+      phase: remaining <= 0 ? "expired" : paused ? "paused" : "active",
+    };
+  }
+
+  async trial(action, session) {
+    if (action === "pause" || action === "operator-status") {
+      if (action === "pause" && !this.state.paused) this.save({ paused: true });
+      return json(this.trialStatus());
+    }
+    if (["wake", "write-wake", "unpause"].includes(action)) {
+      return json({ error: "Control unavailable during a fixed trial" }, 409);
+    }
+    if (!this.valid(session)) return json({ phase: "login" }, 401);
+    let status = this.trialStatus();
+    if (action === "lease") return json(status);
+    if (action !== "admit" && action !== "activity") {
+      return json({ error: "Trial expiry is fixed" }, 409);
+    }
+    if (status.phase !== "active") return json(status, 503);
+    if (action === "activity") return json({ ok: true });
+
+    const healthy = await runtimeReady(this.conf).catch(() => false);
+    if (!this.valid(session)) return json({ phase: "login" }, 401);
+    status = this.trialStatus();
+    if (!healthy || status.phase !== "active") return json(status, 503);
+    return json({ phase: "ready", expires: status.expiresAt });
+  }
+
   async fetch(request) {
     const { action, session, visit, change } = await request.json();
+    if (action === "logout" && session) {
+      this.sql.exec("DELETE FROM revoked WHERE expires <= ?", Date.now());
+      this.sql.exec("INSERT OR IGNORE INTO revoked (id, expires) VALUES (?, ?)", session.id, session.expires);
+      return json({ ok: true });
+    }
+    if (this.conf.trialUntil !== null) return this.trial(action, session);
     if (action === "operator-status") return json(this.status());
     if (action === "wake") return json(this.wakeStatus(await this.ctx.storage.getAlarm()));
     if (action === "write-wake") return this.writeWake(change);
@@ -392,11 +436,6 @@ export class Installation {
         }
         return json(this.status());
       });
-    }
-    if (action === "logout" && session) {
-      this.sql.exec("DELETE FROM revoked WHERE expires <= ?", Date.now());
-      this.sql.exec("INSERT OR IGNORE INTO revoked (id, expires) VALUES (?, ?)", session.id, session.expires);
-      return json({ ok: true });
     }
     if (!this.valid(session)) return json({ phase: "login" }, 401);
     if (action === "lease") return json(this.status());

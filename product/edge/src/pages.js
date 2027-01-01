@@ -224,7 +224,24 @@ if (retryStatus) {
 }`, { "retry-after": String(retryDelay / 1000) });
 }
 
+function trialPage(state, status) {
+  const until = new Date(state.expiresAt).toISOString();
+  const ended = state.phase === "expired" || state.paused;
+  const message = state.phase === "expired" ? "This trial has expired." :
+    state.paused ? "The operator has permanently paused this trial." :
+    status === 503 ? "The gateway could not verify that T3 Code is ready." : "";
+  return page("Fixed bookmark trial", `<p>Access ends at <time datetime="${until}">${until}</time>.</p>
+${message ? `<p class="notice">${message}</p>` : ""}
+<p class="note">This gateway cannot start the machine or extend its running time. The host may go offline earlier.</p>
+${ended || status === 503 ? "" : '<a class="action" href="/">Open T3 Code</a>'}
+${!ended && status === 503 ? "<p>Reload this page to check again.</p>" : ""}
+<footer>
+  <form method="post" action="/_t3/logout"><button class="secondary" type="submit">Sign out of gateway</button></form>
+</footer>`, status);
+}
+
 export function leasePage(state, status = 200) {
+  if (state.mode === "trial") return trialPage(state, status);
   const ttl = state.ttlSeconds;
   const minutes = Math.ceil(ttl / 60);
   const ttlText = ttl === null ? "The gateway has no current lease observation." :
