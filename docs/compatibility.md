@@ -9,24 +9,42 @@ The P01 baseline pins stock T3 Code v0.1.18 at source revision
 
 ## Run the checks
 
+Use the root of the checkout or extracted source archive. The offline probes
+need Linux x86_64, Bash, Python 3.12+, Git and writable `/tmp`. For the complete
+suite, add GNU core utilities and tar, jq, Python SQLite support, the `sqlite3`
+CLI, Node.js 22+ with npm, and current stable Rust with Cargo, rustfmt, Clippy
+and a native linker. The files suite uses `/usr/bin/python3`. Use a local
+[Vault-compatible filesystem](../product/vault/README.md) and allow loopback
+and Unix sockets. Cargo and npm may need network access for locked dependencies.
+
+The locked runtime builds with Rust 1.88+ (ICU 2.4) and Vault with 1.87+.
+Use current stable for the full suite. Clippy 1.88 rejects an existing
+expression in `product/runtime/src/proxy.rs` under `-D warnings`.
+
 ```sh
 scripts/check-product
 scripts/check-probes
 ```
 
 `check-product` runs the offline probe suites and checks any product packages
-present in the checkout. CI runs it on pushes to `main` and pull requests.
+present in the source tree. CI runs it on pushes to `main` and pull requests.
 It requires at least one offline suite under `probes/*/test_offline.py`.
-Each independent `product/*/Cargo.toml` needs a committed `Cargo.lock`.
-It runs Cargo format checks, locked tests and locked Clippy on all targets
+Each discovered `product/*/Cargo.toml` requires a sibling `Cargo.lock`.
+If the source root has its own `.git` directory or worktree file, the lockfile
+must also exist in `HEAD`. An archive ignores any enclosing repository.
+`check-product` runs Cargo format checks, locked tests and locked Clippy on all targets
 with warnings denied. If `product/edge/package.json` exists, it uses Node 22+
 and runs `npm ci --ignore-scripts` followed by `npm test` in a temporary copy.
-It also runs executable `scripts/test-*` suites from the repository root.
+When present, the three browser unit tests run with
+`node --test product/acceptance/browser/browser.test.mjs` on Node 22+.
+They import the Edge protocol module and need no npm install, Chromium or
+live installation. The suite also runs executable
+`scripts/test-*` checks from the source root.
 
 When `product/vault/Cargo.toml` is present, `check-product` requires
 `scripts/test-operator` and builds `t3-boat-vault` with `cargo build --locked`
-in the same temporary target directory as the vault tests. Install `sqlite3`
-on PATH. The operator suite uses that binary to retry a snapshot and export,
+in the same temporary target directory as the vault tests. The operator
+suite uses that binary to retry a snapshot and export,
 reject an archive from a different environment without changing the accepted
 receipt, and restore the accepted generation.
 

@@ -7,10 +7,12 @@ repositories. The full tree includes T3 identity, database files and their WAL
 and shared-memory files, attachments, Git metadata and linked worktrees, and
 ignored and untracked drafts.
 
-Build with stable Rust 1.87 or later on Linux. Use local filesystems that support
-`openat2` (Linux 5.6 or later), atomic no-replace rename, and file and directory
-`fsync`. Run the synthetic tests with Git, Python 3 with SQLite support, and
-`sqlite3` on PATH.
+Build Vault alone with stable Rust 1.87+, Cargo and a native linker on Linux.
+Use local filesystems that support `openat2` (Linux 5.6 or later), atomic
+no-replace rename, and file and directory `fsync`. The checks below also use
+rustfmt, Clippy, Git, Python 3 with SQLite support and `sqlite3` on PATH.
+The [complete product suite](../../docs/compatibility.md#run-the-checks)
+uses current stable Rust (runtime build minimum 1.88) and Python 3.12+.
 
 ```sh
 export CARGO_TARGET_DIR="$(mktemp -d /tmp/t3-boat-vault-build.XXXXXXXX)"

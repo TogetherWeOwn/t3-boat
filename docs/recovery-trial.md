@@ -9,9 +9,11 @@ The upstream source reference is revision `54edf6af83e72fefa86c2977afdd762b90751
 
 ## Run on a disposable Linux x86_64 runner
 
-Use Python 3.12+, Node 22+, Git with `worktree add --orphan`, and a stable Rust
-toolchain that builds the vault lockfile. The runner needs a local filesystem
-that supports the vault's Linux file operations. Put the official archive
+Use Bash, curl, Python 3.12+, Node 22+, Git with `worktree add --orphan`, and
+stable Rust 1.87+ with Cargo and a native linker for the locked Vault build.
+The [complete product suite](compatibility.md#run-the-checks) uses current
+stable Rust and also builds the runtime (Rust 1.88+). The runner needs a local
+filesystem that supports the vault's Linux file operations. Put the official archive
 outside the checkout and fetch Cargo's locked dependencies before entering the
 network namespace. These are the only setup steps that need network access.
 

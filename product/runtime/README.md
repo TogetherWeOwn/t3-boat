@@ -4,7 +4,7 @@ This is an unofficial single-owner host for stock T3 Code **0.1.18** on a dedica
 
 ## Install and bootstrap
 
-1. On a compatible Linux x86-64 build machine, build the runtime with stable Rust. Use a target directory outside the checkout.
+1. On a compatible Linux x86-64 build machine, use stable Rust 1.88+ with Cargo and a native linker. The locked ICU 2.4 dependencies require Rust 1.88. Use a target directory outside the checkout.
 
    ```sh
    export CARGO_TARGET_DIR="$(mktemp -d)"
@@ -53,6 +53,8 @@ sudo -u t3-app env HOME=/srv/t3-boat/data T3CODE_HOME=/srv/t3-boat/data/.t3 \
 - `t3-boat-runtime validate CONFIG` checks the configuration. `discover CONFIG` prints the UUID of a compatible stock descriptor without opening the proxy port. `verify CONFIG PIN` checks the live descriptor against the pin. `serve CONFIG PIN` performs that check before listening. Use `-` for `CONFIG` to read JSON from standard input. Bootstrap uses this to pass the root-only configuration across `runuser`. The pin file contains the canonical UUID with an optional final newline.
 
 ## Checks
+
+Use current stable Rust with rustfmt and Clippy for the checks. The [complete offline suite](../../docs/compatibility.md#run-the-checks) has additional prerequisites and omits the final Python smoke test.
 
 ```sh
 export CARGO_TARGET_DIR="$(mktemp -d)"

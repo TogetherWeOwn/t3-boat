@@ -25,13 +25,18 @@ This is an unofficial, single-owner host for stock T3 Code **0.1.18** on a dedic
 
 ## Checks and components
 
-From the repository root, use Node.js 22+, stable Rust 1.87+ with rustfmt and Clippy, Python 3.10+ with SQLite support, Git and `sqlite3`. The checks use synthetic data and local services. Dependency setup can fetch locked packages.
+Run the complete suite from the root of a checkout or extracted source archive on Linux x86_64. Use Bash, GNU core utilities and tar, Git, jq, Python 3.12+ with SQLite support, the `sqlite3` CLI, Node.js 22+ with npm, and current stable Rust with Cargo, rustfmt, Clippy and a native linker. Building both locked binaries requires Rust 1.88+. The tests use synthetic data and local services. Dependency setup can fetch locked packages.
 
 ```sh
 scripts/check-product
 ```
 
-This runs the offline probe, runtime and vault checks, local Worker tests, and the acceptance, power and files suites. For opt-in drills on a disposable Linux x86_64 runner, follow the [pinned stock compatibility drill](docs/compatibility.md#run-the-checks) and the [pinned saved-thread recovery drill](docs/recovery-trial.md#run-on-a-disposable-linux-x86_64-runner).
+This runs the offline probe, runtime and Vault checks, local Worker and browser unit tests, and the acceptance, operator, power and files suites. See [check details and the opt-in stock probe](docs/compatibility.md#run-the-checks).
+
+On a disposable runner, opt into the [local bookmark trial](docs/bookmark-trial.md) or [saved-thread recovery trial](docs/recovery-trial.md#run-on-a-disposable-linux-x86_64-runner). Two other checks require a disposable installation and are outside the offline suite.
+
+- [`scripts/check-live-browser`](product/acceptance/browser/README.md) exercises pairing, anonymous access and reconnect in Chromium. Owner visits can wake the machine.
+- [`probes/recovery/fixture.py`](probes/recovery/README.md) seeds a fresh test host and verifies the saved thread, attachment and Git state after reboot or restore. Keep the receipt private.
 
 - [Browser gateway and lifecycle](product/edge/README.md)
 - [Host runtime and stock smoke test](product/runtime/README.md)

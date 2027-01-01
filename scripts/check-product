@@ -16,7 +16,12 @@ trap 'rm -rf -- "$scratch"' EXIT
 for manifest in "${manifests[@]}"; do
     package=${manifest%/*}
     lockfile=$package/Cargo.lock
-    if [[ ! -f $lockfile ]] || ! git cat-file -e "HEAD:$lockfile" 2>/dev/null; then
+    if [[ ! -f $lockfile ]]; then
+        printf 'Missing lockfile %s for %s\n' "$lockfile" "$manifest" >&2
+        exit 1
+    fi
+    # An extracted archive may sit inside an unrelated checkout.
+    if [[ -e .git || -L .git ]] && ! git --git-dir=.git cat-file -e "HEAD:$lockfile" 2>/dev/null; then
         printf 'Missing committed lockfile for %s\n' "$manifest" >&2
         exit 1
     fi
@@ -34,12 +39,21 @@ for manifest in "${manifests[@]}"; do
     )
 done
 
-if [[ -f product/edge/package.json ]]; then
-    printf 'Checking Node package product/edge\n'
+browser_test=product/acceptance/browser/browser.test.mjs
+if [[ -f product/edge/package.json || -f $browser_test ]]; then
     if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)'; then
-        echo 'product/edge requires Node 22 or newer.' >&2
+        echo 'Edge and browser checks require Node 22 or newer.' >&2
         exit 1
     fi
+fi
+
+if [[ -f $browser_test ]]; then
+    printf 'Running %s\n' "$browser_test"
+    node --test "$browser_test"
+fi
+
+if [[ -f product/edge/package.json ]]; then
+    printf 'Checking Node package product/edge\n'
     mkdir -- "$scratch/edge"
     tar -C product/edge --exclude=node_modules -cf - . | tar -C "$scratch/edge" -xf -
     (

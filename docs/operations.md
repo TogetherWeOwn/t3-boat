@@ -2,13 +2,22 @@
 
 This unofficial installation serves one owner's stock T3 Code 0.1.18 through
 one Cloudflare Worker and one dedicated personal Linux x86-64 Boat machine.
-Bookmark the single HTTPS origin. Use a trusted Linux operator machine with
-Python 3.9+, Bash, Git, curl, jq, Rust 1.87+, the official Boat CLI v1.0.211, Node 22+
-and Wrangler with `deploy --secrets-file`. Use a reviewed checkout. Production
-requires an active Cloudflare zone you control and a custom hostname free of conflicting DNS
-records and Workers routes. Keep operator files outside Git, shell tracing,
-shared terminals and logs. A Boat lease can expire during work. The app has no
-atomic stop-consent interface. [Runtime](../product/runtime/README.md)
+Bookmark the single HTTPS origin. Use a reviewed checkout on a trusted Linux
+x86_64 operator machine.
+
+- The [operator CLI](../product/operator/README.md) requires Python 3.9+.
+  The steps below also use Bash, GNU core utilities, Git, curl, jq, the official
+  Boat CLI v1.0.211, Node 22+ and Wrangler with `deploy --secrets-file`.
+- Building both locked binaries requires stable Rust 1.88+ with Cargo and a
+  native linker. Vault alone builds with Rust 1.87+.
+- The [complete offline suite](compatibility.md#run-the-checks) requires
+  Python 3.12+ with SQLite support, `sqlite3`, tar, npm and current stable
+  Rust with rustfmt and Clippy. It needs no provider account.
+
+Production requires an active Cloudflare zone you control and a custom hostname
+free of conflicting DNS records and Workers routes. Keep operator files outside
+Git, shell tracing, shared terminals and logs. A Boat lease can expire during
+work. The app has no atomic stop-consent interface. [Runtime](../product/runtime/README.md)
 · [Edge](../product/edge/README.md) · [Vault](../product/vault/README.md)
 
 ### Optional disposable trial on workers.dev
