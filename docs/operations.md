@@ -232,7 +232,12 @@ op boat-check running --holds "$holds"
 "${boat_cli[@]}" ssh "$machine"
 ```
 
-On the Boat machine, install the pinned release and stage the runtime config.
+On the Boat machine, confirm the [runtime prerequisites](../product/runtime/README.md#install-and-bootstrap),
+including systemd and Python 3. Before the relay starts, the startup check
+requires an authenticated local workspace read as `t3-app`. If it fails,
+keep the port closed and follow [startup and recovery](../product/runtime/README.md#startup-and-recovery).
+
+Install the pinned release and stage the runtime config.
 The link publishes the complete file without replacing an existing config.
 A different existing config calls for investigation. Bootstrap reuses its
 root-owned pin and verifies the live stock descriptor on retry.
@@ -341,15 +346,23 @@ copy `$state/owner-key` to the browser. Confirm an anonymous visit shows the
 gateway login. Sign in, then create a stock pairing link on the running host
 using the exact public origin. Use the private owner terminal and open the
 short-lived link directly in the same browser profile. Leave pairing output
-out of logs and chat.
+out of logs and chat. Start from `/` so `t3-app` needs no access to private
+staging directories. Leave their permissions unchanged.
 
 ```bash
 op boat-check running --holds "$holds"
 "${boat_cli[@]}" ssh "$machine"
-# On Boat. Substitute the exact bookmark origin.
-sudo -u t3-app env HOME=/srv/t3-boat/data T3CODE_HOME=/srv/t3-boat/data/.t3 \
-  /opt/t3-boat/t3-0.1.18/t3 auth pairing create \
-  --base-url https://t3.example.com --ttl 5m --label "Owner browser"
+```
+
+On Boat, substitute the exact approved bookmark origin for `https://t3.example.com`.
+
+```bash
+(
+  cd / &&
+  sudo -u t3-app env HOME=/srv/t3-boat/data T3CODE_HOME=/srv/t3-boat/data/.t3 \
+    /opt/t3-boat/t3-0.1.18/t3 auth pairing create \
+    --base-url https://t3.example.com --ttl 5m --label "Owner browser"
+)
 ```
 
 Bookmark the origin without credentials or pairing fragments. Open a test

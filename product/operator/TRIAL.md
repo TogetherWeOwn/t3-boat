@@ -88,8 +88,10 @@ wr deploy --config "$config" --secrets-file "$state/secrets.json"
 ```
 
 Verify the active version, bindings, sole origin, TLS and `op status` before
-using `$state/owner-key` and step 3's T3 pairing command. Issued trials
-allow only `trial-bundle`, `dry-run`, `ready`, `status` and `pause`.
+signing in with `$state/owner-key`. Repeat the holds and owner CLI checks
+above in place of `op boat-check`, then use `"${boat_cli[@]}" ssh "$machine"`
+and run only step 3's on-host pairing command with the approved workers.dev
+origin. After issuance, `op` allows only `trial-bundle`, `dry-run`, `ready`, `status` and `pause`.
 
 **Cleanup even after failure.** Expiry or a failed retry cannot remove a
 deployment. Close clients, run `op pause` and confirm `op status` if deployed

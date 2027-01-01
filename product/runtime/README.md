@@ -30,18 +30,21 @@ This is an unofficial single-owner host for stock T3 Code **0.1.18** on a dedica
    }
    ```
 
-4. Run `sudo deploy/runtime/install.sh bootstrap`. Bootstrap starts the loopback T3 service, reads its live descriptor, and verifies that the service owns the only port 3773 listener. It pins the observed UUID once at `/etc/t3-boat/environment-id` (`root:root`, mode `0600`). On first pinning it restarts T3 and verifies the same UUID and version. Systemd runs the workspace check before starting the runtime. Bootstrap enables the app and relay only after the runtime binds and reports ready. Repeating bootstrap reuses the pin and leaves running stock alone. Keep the pin with the corresponding data when restoring the same environment.
+4. Run `sudo deploy/runtime/install.sh bootstrap`. Bootstrap starts the loopback T3 service, reads its live descriptor, and verifies that the service owns the only port 3773 listener. It pins the observed UUID once at `/etc/t3-boat/environment-id` (`root:root`, mode `0600`). On first pinning it restarts T3 and verifies the same UUID and version. Systemd runs the Python 3 [startup check](#startup-and-recovery) and requires an authenticated workspace read before starting the runtime. Bootstrap enables the app and relay only after the runtime binds and reports ready. Repeating bootstrap reuses the pin and leaves running stock alone. Keep the pin with the corresponding data when restoring the same environment.
 
 5. Publish only port 8787 through Boat's private localhost hosting, and give the Worker its Boat origin and `_port_auth` value. The Worker should verify `GET /_t3/ready` before admitting traffic. Use the private Boat host settings for port 8787 and keep port 3773 unhosted. [Boat port hosting](https://docs.boat.dev/hosting/host-cli#boat-host-sandbox-id-port)
 
 The app runs as `t3-app` in `t3-boat-app.service` on `127.0.0.1:3773`. Its home is `/srv/t3-boat/data`, its `T3CODE_HOME` is `/srv/t3-boat/data/.t3`, and its projects directory and working directory are `/srv/t3-boat/data/projects`. The installer preserves existing data and requires these directories to be private and owned by `t3-app`. The stock managed policy disables T3 Connect, telemetry, and built-in updates on this dedicated machine. The runtime runs as `t3-boat-runtime` in `t3-boat-runtime.service` on `127.0.0.1:8787`. Systemd gives this user copies of the root-only configuration and pin as service credentials.
 
-To pair the owner, mint a short-lived link on the machine and open it privately using the public bookmark origin. Stock startup pairing output is suppressed in the app unit.
+On the running host, replace `https://t3.example.com` with the approved `PUBLIC_ORIGIN`. Use a private terminal, keep the token and link out of logs and chat, and open the link in the owner's browser. Stock startup pairing output is suppressed in the app unit.
 
 ```sh
-sudo -u t3-app env HOME=/srv/t3-boat/data T3CODE_HOME=/srv/t3-boat/data/.t3 \
-  /opt/t3-boat/t3-0.1.18/t3 auth pairing create \
-  --base-url https://t3.example.test --ttl 5m
+(
+  cd / &&
+  sudo -u t3-app env HOME=/srv/t3-boat/data T3CODE_HOME=/srv/t3-boat/data/.t3 \
+    /opt/t3-boat/t3-0.1.18/t3 auth pairing create \
+    --base-url https://t3.example.com --ttl 5m --label "Owner browser"
+)
 ```
 
 ## Startup and recovery

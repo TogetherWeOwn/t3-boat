@@ -44,14 +44,18 @@ The Worker replaces any client `_port_auth` with its configured value, adds `X-T
 
 1. Open the public bookmark, or open a T3 browser pairing link on that origin. Sign in with the gateway owner key if prompted. The gateway returns to the path and query you opened. Its form JavaScript preserves the fragment across the login redirect so a native pairing token in the fragment stays in the browser.
 2. Wait for T3 Code to load. In automatic mode, the gateway keeps the original URL during startup and offers retry. An already signed-in browser coming from an external site may need to click **Retry** before the visit can start the machine.
-3. For a new browser profile, use T3's own pairing. While the machine is up, run this with the installed v0.1.18 `t3` CLI as `t3-app` on the host.
+3. For a new browser profile, use T3's own pairing. On the running host, use a private terminal and replace `https://t3.example.com` with the approved `PUBLIC_ORIGIN`. Keep the token and link out of logs and chat.
 
    ```sh
-   env HOME=/srv/t3-boat/data T3CODE_HOME=/srv/t3-boat/data/.t3 \
-     t3 auth pairing create --ttl 10m --label "Owner browser" --base-url https://t3.example.com
+   (
+     cd / &&
+     sudo -u t3-app env HOME=/srv/t3-boat/data T3CODE_HOME=/srv/t3-boat/data/.t3 \
+       /opt/t3-boat/t3-0.1.18/t3 auth pairing create \
+       --base-url https://t3.example.com --ttl 5m --label "Owner browser"
+   )
    ```
 
-   Substitute the exact public origin. Open the printed `/pair#token=…` link in the same browser profile or paste the one-time token into T3's pairing form. If the link expires during startup or was already consumed, mint a new link. Each browser profile needs its own native session. Desktop clients and standalone remote tools do not share the browser's gateway cookie and are outside this integration.
+   Open the printed `/pair#token=…` link in the same browser profile or paste the one-time token into T3's pairing form. If the link expires during startup or was already consumed, mint a new link. Each browser profile needs its own native session. Desktop clients and standalone remote tools do not share the browser's gateway cookie and are outside this integration.
 
 Ordinary app requests keep T3's cookies, bearer auth, DPoP, paths and queries. WebSockets carry native authentication, subprotocol, text and binary messages. Same-install redirects are rewritten to the bookmark. Redirects to other origins fail closed, so any T3 feature that requires an HTTP redirect off-origin may need a separate flow. The gateway session has its own 12-hour host-only, Secure, HTTP-only cookie and does not create, refresh or revoke a T3 session.
 
