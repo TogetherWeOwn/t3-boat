@@ -23,6 +23,22 @@ with warnings denied. If `product/edge/package.json` exists, it uses Node 22+
 and runs `npm ci --ignore-scripts` followed by `npm test` in a temporary copy.
 It also runs executable `scripts/test-*` suites from the repository root.
 
+When `product/vault/Cargo.toml` is present, `check-product` requires
+`scripts/test-operator` and builds `t3-boat-vault` with `cargo build --locked`
+in the same temporary target directory as the vault tests. Install `sqlite3`
+on PATH. The operator suite uses that binary to retry a snapshot and export,
+reject an archive from a different environment without changing the accepted
+receipt, and restore the accepted generation.
+
+`check-product` ignores inherited `T3_OPERATOR_VAULT` and `T3_OPERATOR_WRANGLER`
+settings. For a standalone `scripts/test-operator` run, set `T3_OPERATOR_VAULT`
+to the absolute path of a built vault to include the backup drill. The optional
+Wrangler dry run is separate and requires a trusted local executable.
+
+```sh
+T3_OPERATOR_WRANGLER=/absolute/path/to/wrangler scripts/test-operator OperatorTest.test_wrangler_dry_run
+```
+
 The live probe is an explicit opt-in on a Linux x86_64 machine with Python
 3.12+, Git with `worktree add --orphan` support, and writable space in
 `/tmp`. The default live invocation uses curl to fetch the public archive.

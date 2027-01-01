@@ -4,6 +4,10 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 shopt -s nullglob
 manifests=(product/*/Cargo.toml)
+if [[ -f product/vault/Cargo.toml && ( ! -f scripts/test-operator || ! -x scripts/test-operator ) ]]; then
+    echo 'Vault checks require executable scripts/test-operator.' >&2
+    exit 1
+fi
 scripts/check-probes
 
 scratch=$(mktemp -d /tmp/t3-product.XXXXXXXX)
@@ -24,6 +28,9 @@ for manifest in "${manifests[@]}"; do
         cargo fmt --all -- --check
         cargo test --locked
         cargo clippy --locked --all-targets -- -D warnings
+        if [[ $package == product/vault ]]; then
+            cargo build --locked --bin t3-boat-vault
+        fi
     )
 done
 
@@ -43,9 +50,14 @@ if [[ -f product/edge/package.json ]]; then
     )
 fi
 
+unset T3_OPERATOR_VAULT T3_OPERATOR_WRANGLER
 for suite in scripts/test-*; do
     if [[ -f $suite && -x $suite ]]; then
         printf 'Running %s\n' "$suite"
-        "$suite"
+        if [[ $suite == scripts/test-operator && -f product/vault/Cargo.toml ]]; then
+            T3_OPERATOR_VAULT="$scratch/vault-target/debug/t3-boat-vault" "$suite"
+        else
+            "$suite"
+        fi
     fi
 done

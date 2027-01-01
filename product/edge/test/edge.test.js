@@ -711,27 +711,42 @@ test("another scheduled wake cannot replay an uncertain resume for the same stop
   assert.equal(h.path("/api/v1/limits").length, 1);
 });
 
-test("wake replacement and cancellation preserve earlier renewal and renewal rearms the wake",
+test("wake replacement and cancellation preserve earlier renewal",
   { timeout: 12_000 }, async t => {
     const h = await harness(t);
     const { cookie } = await h.login();
-    h.running(120_000);
+    // A seven-minute lease renews in two minutes. Both wakes stay beyond the test timeout.
+    h.running(420_000);
     assert.equal((await h.request("/", requestAs(cookie, doc))).status, 200);
     const renewal = await h.alarm();
-    assert.ok(renewal > Date.now());
-    assert.equal((await h.writeWake(0, iso(60_000))).status, 200);
+    assert.equal(renewal, Date.parse(h.machine.archiveAfter) - 300_000);
+    const later = new Date(renewal + 60_000).toISOString();
+    assert.equal((await h.writeWake(0, later)).status, 200);
     assert.deepEqual((await h.wake()).alarm, { at: renewal, state: "waiting-for-renewal" });
-    const earlier = iso(250);
-    assert.ok(Date.parse(earlier) < renewal);
+    const earlier = new Date(renewal - 60_000).toISOString();
     assert.equal((await h.writeWake(1, earlier)).status, 200);
     assert.equal(await h.alarm(), Date.parse(earlier));
     assert.equal((await h.writeWake(2, null)).status, 200);
+    assert.equal((await h.wake()).state, "cancelled");
     assert.equal(await h.alarm(), renewal);
-    const later = iso(60_000);
     assert.equal((await h.writeWake(3, later)).status, 200);
-    await until(async () => (await (await h.operator("status")).json()).renewal === "extended",
-      "the original alarm renewed the lease");
-    assert.deepEqual((await h.wake()).alarm, { at: Date.parse(later), state: "confirmed" });
-    assert.equal(h.path(sandbox, "PATCH").length, 1);
+    assert.deepEqual((await h.wake()).alarm, { at: renewal, state: "waiting-for-renewal" });
+    assert.equal(h.path(sandbox, "PATCH").length, 0);
     assert.equal(h.path(sandbox + "/resume", "POST").length, 0);
   });
+
+test("a real renewal alarm rearms the wake", { timeout: 12_000 }, async t => {
+  const h = await harness(t);
+  const { cookie } = await h.login();
+  // Arm the wake first so no setup has to beat the short lease's renewal alarm.
+  const later = iso(60_000);
+  assert.equal((await h.writeWake(0, later)).status, 200);
+  h.running(120_000);
+  assert.equal((await h.request("/", requestAs(cookie, doc))).status, 200);
+  await until(async () => (await h.alarm({ details: true })).completed === 1,
+    "the worker completed the renewal alarm");
+  assert.equal((await (await h.operator("status")).json()).renewal, "extended");
+  assert.deepEqual((await h.wake()).alarm, { at: Date.parse(later), state: "confirmed" });
+  assert.equal(h.path(sandbox, "PATCH").length, 1);
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 0);
+});

@@ -467,19 +467,22 @@ print(json.dumps({**receipt, 'bytes': len(raw), 'sha256': a.sha256}))
         private(data / "draft", "second draft\n")
         second = json.loads(vault("snapshot", "--quiesced", "--generation", "2", "--parent-sha256", first["sha256"]))
         options = ["--vault-cli", binary, *paths]
+        receipt = self.root / "receipt"
         for item in (first, second):
-            result = self.op("export", *options, "--receipt", private(self.root / "receipt", item))
-            self.assertEqual(result["sha256"], item["sha256"])
-        self.assertEqual(self.op("verify-backup", *options)["generation"], 2)
+            result = self.op("export", *options, "--receipt", private(receipt, item))
+            self.assertEqual(result, {"ok": True, **item})
         accepted = self.state / "backup.json"
         pin = accepted.read_bytes()
+        self.assertEqual(self.op("export", *options, "--receipt", receipt), {"ok": True, **second})
+        self.assertEqual(accepted.read_bytes(), pin)
+        self.assertEqual(self.op("verify-backup", *options), {"ok": True, **second})
         private(identity, OTHER_ID + "\n")
         third = json.loads(vault("snapshot", "--quiesced", "--generation", "3", "--parent-sha256", second["sha256"]))
         # A healthy source tree cannot vouch for a different archived identity.
         private(identity, ENV_ID)
-        self.op("export", *options, "--receipt", private(self.root / "receipt", third), ok=False)
+        self.op("export", *options, "--receipt", private(receipt, third), ok=False)
         self.assertEqual(accepted.read_bytes(), pin)
-        self.assertEqual(self.op("verify-backup", *options)["generation"], 2)
+        self.assertEqual(self.op("verify-backup", *options), {"ok": True, **second})
         data.rename(self.root / "preserved-source")
         vault("restore", "--generation", "2", "--sha256", second["sha256"])
         self.assertEqual((data / "draft").read_text(), "second draft\n")
