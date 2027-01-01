@@ -8,6 +8,7 @@ import { Readable } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Miniflare, Response } from "miniflare";
+import { config, newSession } from "../src/protocol.js";
 
 const token = byte => Buffer.alloc(32, byte).toString("base64url");
 const bindings = {
@@ -228,6 +229,68 @@ test("login preserves the native pairing target and all denied routes leave Boat
   assert.equal((await h.request("/api", requestAs(cookie))).status, 401);
   assert.deepEqual(h.trace, []);
 });
+
+test("owner document headers on T3 service routes never request a resume or a retry page", async t => {
+  const yesterday = Date.now() - 86_400_000;
+  t.mock.method(Date, "now", () => yesterday, { times: 1 });
+  const [expired] = (await newSession(config(bindings))).split(";");
+  const h = await harness(t);
+  const { cookie } = await h.login();
+  const session = "/api/auth/session?next=/pair";
+  const descriptor = "/.well-known/t3/environment";
+  const owner = requestAs(cookie, doc);
+  const unavailable = async (path, init = owner) => {
+    const response = await h.request(path, init);
+    assert.equal(response.status, 503, path);
+    assert.equal(response.headers.get("retry-after"), "5", path);
+    assert.match(response.headers.get("content-type"), /^application\/json/, path);
+    assert.deepEqual(await response.json(), { error: "T3 Code is unavailable" }, path);
+  };
+
+  assert.equal((await h.request(session, requestAs(cookie, { ...doc, origin: "https://foreign.example" }))).status, 403);
+  assert.equal((await h.request(session, requestAs(expired))).status, 401);
+  assert.match(await (await h.request("/", requestAs(expired, doc))).text(), /Sign in to T3 Code/);
+  assert.deepEqual(h.trace, []);
+  const paths = [
+    "/api", "/api/", session, "/api/auth/browser-session", "/api/auth/websocket-ticket/rpc",
+    descriptor, "/.well-known/t3/desktop-readiness", "/.well-known/oauth-protected-resource/mcp",
+    "/ws", "/ws?orchestrationProtocol=2", "/ws/voice", "/oauth/token", "/mcp", "/mcp/up/fixture",
+    "/%61pi%2Fauth/session", "/%252FWS/voice", "/.well-known%5Ct3/environment",
+  ];
+  for (const path of paths) await unavailable(path);
+  await unavailable(session);
+  await unavailable(session, requestAs(cookie, { ...doc, "sec-fetch-site": "cross-site" }));
+  await unavailable("/threads/fixture", requestAs(cookie, { ...doc, accept: "application/json" }));
+  assert.equal(h.path(sandbox).length, paths.length + 3);
+  assert.deepEqual(h.trace, h.path(sandbox));
+  assert.equal((await (await h.operator("status")).json()).resume, null);
+
+  h.running(-1000);
+  await unavailable(session);
+  h.running();
+  for (const path of [session, descriptor]) {
+    const response = await h.request(path, owner);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "app " + path);
+  }
+  assert.equal((await (await h.operator("status")).json()).autoUntil, 0);
+  h.app = () => ({ status: 302, headers: { location: "https://foreign.example/" } });
+  await unavailable(session);
+});
+
+for (const path of ["/", "/pair", "/settings/general?next=/api", "/apiary"]) {
+  test(`owner document ${path} can resume once across retries`, async t => {
+    const h = await harness(t);
+    const { cookie, response: login } = await h.login(path === "/pair" ? "/pair#token=synthetic" : path);
+    assert.equal(login.headers.get("location"), path);
+    for (let i = 0; i < 2; i++) {
+      const response = await h.request(path, requestAs(cookie, doc));
+      assert.equal(response.status, 503);
+      assert.match(await response.text(), /id="retry-status"/);
+    }
+    assert.equal(h.path(sandbox + "/resume", "POST").length, 1);
+  });
+}
 
 test("incomplete ownership prevents browser wake, relay and lease renewal", async t => {
   const h = await harness(t);

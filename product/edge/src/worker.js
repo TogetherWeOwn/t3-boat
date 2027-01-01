@@ -9,15 +9,19 @@ const CONTROL = "/_t3/";
 const MAX_RETURN = 16_384;
 const UNAVAILABLE = { error: "T3 Code is unavailable" };
 
-function controls(path) {
+function matchesRoute(path, pattern) {
   for (let layer = 0; layer < 8; layer++) {
     const normalized = new URL("https://control.invalid" + path.replaceAll("\\", "/")).pathname;
-    if (/^\/+_t3(?:\/|$)/i.test(normalized)) return true;
+    if (pattern.test(normalized)) return true;
     const decoded = path.replace(/%([a-f0-9]{2})/gi, (_, bytes) => String.fromCharCode(parseInt(bytes, 16)));
     if (decoded === path) return false;
     path = decoded;
   }
   return true;
+}
+
+function controls(path) {
+  return matchesRoute(path, /^\/+_t3(?:\/|$)/i);
 }
 
 function returnTo(value, origin) {
@@ -36,6 +40,11 @@ function navigation(request) {
   const acceptsHtml = (request.headers.get("accept") ?? "").split(",")
     .some(value => /^\s*text\/html\s*(?:;|$)/i.test(value));
   return acceptsHtml && (mode === null || mode === "navigate") && (dest === null || dest === "document");
+}
+
+function appDocument(request, path) {
+  // Stock T3 0.1.18 service prefixes (packages/shared/src/devProxy.ts).
+  return navigation(request) && !matchesRoute(path, /^\/+(?:api|oauth|\.well-known|ws|mcp)(?:\/|$)/i);
 }
 
 function sameOrigin(request, conf) {
@@ -176,7 +185,7 @@ async function route(request, env) {
   }
 
   if (!session) return unauthorized();
-  const document = navigation(request);
+  const document = appDocument(request, path);
   const visit = document && !["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site"));
   const admission = await call("admit", session, visit);
   if (admission.status === 401) return unauthorized();
@@ -190,7 +199,8 @@ export default {
     try {
       return await route(request, env);
     } catch {
-      return navigation(request) ? waitingPage("unavailable") : json(UNAVAILABLE, 503, { "retry-after": "5" });
+      return appDocument(request, new URL(request.url).pathname) ?
+        waitingPage("unavailable") : json(UNAVAILABLE, 503, { "retry-after": "5" });
     }
   },
 };
