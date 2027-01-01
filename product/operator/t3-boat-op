@@ -161,11 +161,18 @@ def new_keys():
 
 def check_identity(identity):
     origin = identity["PUBLIC_ORIGIN"]
-    host = origin.removeprefix("https://")
-    require(origin == "https://" + host and len(host) <= 253 and
-            matches(rf"{LABEL}(?:\.{LABEL})+", host) and re.search("[a-z]", host.split(".")[-1])
-            and not host.endswith((".boat.dev", ".localhost", ".workers.dev")) and host != "boat.dev",
-            "use the canonical HTTPS origin of a custom domain")
+    if "workers_dev_subdomain" in identity:
+        subdomain = identity["workers_dev_subdomain"]
+        require(matches(LABEL, subdomain) and
+                origin == f'https://{identity["worker"]}.{subdomain}.workers.dev',
+                "use the exact disposable HTTPS origin for this Worker and account subdomain")
+    else:
+        host = origin.removeprefix("https://")
+        require(origin == "https://" + host and len(host) <= 253 and
+                matches(rf"{LABEL}(?:\.{LABEL})+", host) and re.search("[a-z]", host.split(".")[-1])
+                and not host.endswith((".boat.dev", ".localhost", ".workers.dev"))
+                and host not in ("boat.dev", "workers.dev"),
+                "use the canonical HTTPS origin of a custom domain")
     require(matches(ID, identity["BOAT_MACHINE_ID"])
             and matches(r"https://[a-z0-9](?:[a-z0-9-]{0,56}[a-z0-9])?-8787\.on\.boat\.dev",
                         identity["BOAT_ORIGIN"])
@@ -177,7 +184,7 @@ def check_identity(identity):
 
 
 def initialize(args):
-    return {
+    identity = {
         "PUBLIC_ORIGIN": args.origin,
         "BOAT_ORIGIN": f"https://{args.subdomain}-8787.on.boat.dev",
         "BOAT_MACHINE_ID": args.machine,
@@ -186,6 +193,9 @@ def initialize(args):
         "account": args.account,
         "expected": pin(args.expect_environment) if args.expect_environment else None,
     }
+    if args.disposable_workers_dev is not None:
+        identity["workers_dev_subdomain"] = args.disposable_workers_dev
+    return identity
 
 
 def save(root, state):
@@ -206,7 +216,10 @@ def bundle(root, state):
     edge = ROOT / "product/edge"
     template, count = re.subn(r'\Aname = "[^"\n]+"\n', f'name = "{identity["worker"]}"\n',
                               (edge / "wrangler.toml").read_text())
-    require(count == 1, "unexpected committed Wrangler template")
+    require(count == 1 and "workers_dev = false\npreview_urls = false\n" in template,
+            "unexpected committed Wrangler template")
+    if "workers_dev_subdomain" in identity:
+        template = template.replace("workers_dev = false", "workers_dev = true", 1)
     config = f'account_id = "{identity["account"]}"\n' + template + "\n[vars]\n"
     variables = {name: identity[name] for name in
                  ("PUBLIC_ORIGIN", "BOAT_ORIGIN", "BOAT_MACHINE_ID", "BOAT_MACHINE_SIZE")}
@@ -558,10 +571,12 @@ def arguments():
     parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--state", required=True, type=Path, help="absolute private installation directory")
     commands = parser.add_subparsers(dest="command", required=True)
-    init = commands.add_parser("init", help="pin installation coordinates and stage runtime.json")
+    init = commands.add_parser("init", allow_abbrev=False, help="pin installation coordinates and stage runtime.json")
     for name in ("origin", "subdomain", "machine", "worker", "account"):
         init.add_argument("--" + name, required=True)
     init.add_argument("--size", choices=("small", "default"), required=True)
+    init.add_argument("--disposable-workers-dev", metavar="ACCOUNT_LABEL",
+                      help="accept only https://WORKER.ACCOUNT_LABEL.workers.dev for a disposable test")
     init.add_argument("--expect-environment", type=Path, help="private source environment-id for replacement")
     for command in ("pin", "boat-key", "port-import"):
         commands.add_parser(command).add_argument("file", type=Path)

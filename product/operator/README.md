@@ -28,6 +28,21 @@ transfer and restore are owner steps. The operator's local hold check cannot
 govern an enabled Worker's own browser-triggered resume or lease renewal.
 Coordinate holds with a confirmed Worker pause.
 
+Production uses a custom domain. For a disposable Free account test only,
+verify the account ID and workers.dev label together in Cloudflare first.
+Use fresh state under an existing private parent. For example, with synthetic
+coordinates and an unused Worker name, run
+
+```bash
+product/operator/t3-boat-op --state "$HOME/.local/state/t3-boat/t3-check-01" init \
+  --worker t3-check-01 --account 0123456789abcdef0123456789abcdef \
+  --disposable-workers-dev owner-test --origin https://t3-check-01.owner-test.workers.dev \
+  --machine bx_23456789 --subdomain synthetic --size small
+```
+
+Only the exact Worker and account label match. See the operations guide
+for readiness, deployment and mandatory test key cleanup.
+
 Run `scripts/test-operator` for loopback fixtures. Set `T3_OPERATOR_VAULT` to an
 absolute path to the built Vault and `T3_OPERATOR_WRANGLER` to a trusted
 Wrangler executable to include the real backup drill and deploy dry run.

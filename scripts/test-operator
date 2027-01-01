@@ -22,6 +22,7 @@ CLI = ROOT / "product/operator/t3-boat-op"
 ENV_ID = "d1f6cf34-7197-465a-9331-8d9673806cb5"
 OTHER_ID = "11111111-2222-3333-4444-555555555555"
 ORIGIN = "https://t3.example.test"
+DISPOSABLE = "https://t3-fixture.owner-test.workers.dev"
 BOAT = "https://synthetic-8787.on.boat.dev"
 MACHINE = "bx_23456789"
 SECRET = "boat_synthetic_fixture_only"
@@ -169,8 +170,14 @@ class OperatorTest(unittest.TestCase):
             "url": BOAT + "?_token=" + PORT_TOKEN,
         }
         self.port = private(self.root / "port", self.port_receipt)
-        self.coordinates = ["--origin", ORIGIN, "--machine", MACHINE, "--size", "small",
-                            "--subdomain", "synthetic", "--worker", "t3-fixture", "--account", "a" * 32]
+        self.coordinates = self.init_args()
+
+    def init_args(self, origin=ORIGIN, label=None, account="a" * 32):
+        args = ["--origin", origin, "--machine", MACHINE, "--size", "small",
+                "--subdomain", "synthetic", "--worker", "t3-fixture", "--account", account]
+        if label is not None:
+            args.extend(["--disposable-workers-dev", label])
+        return args
 
     def op(self, *args, ok=True, port=None):
         command = [str(CLI)] if port is None else [sys.executable, "-B", "-c", LOOPBACK, port, str(CLI)]
@@ -196,17 +203,55 @@ class OperatorTest(unittest.TestCase):
         self.assertTrue(result.stderr.startswith("t3-boat-op: "))
         return result.stderr
 
-    def setup_bundle(self):
-        self.op("init", *self.coordinates)
+    def setup_bundle(self, origin=ORIGIN, label=None):
+        self.op("init", *self.init_args(origin, label))
         self.op("pin", self.pin)
         self.op("boat-key", self.key)
         self.op("port-import", self.port)
         self.op("bundle")
         return json.loads((self.state / "secrets.json").read_text())
 
+    def test_disposable_origin_rejections(self):
+        for origin in (DISPOSABLE, "https://workers.dev", "https://owner-test.workers.dev"):
+            self.op("init", *self.init_args(origin), ok=False)
+        for origin in (ORIGIN, DISPOSABLE.replace("https:", "http:"),
+                       DISPOSABLE.replace("t3-fixture", "preview-t3-fixture"),
+                       DISPOSABLE.replace("owner-test", "other"), DISPOSABLE.upper(),
+                       DISPOSABLE.replace("://", "://user@"), DISPOSABLE.replace("://", "://extra."),
+                       *(DISPOSABLE + suffix for suffix in (".", ":443", "/", "?q", "#f", ".example.test", "\n"))):
+            self.op("init", *self.init_args(origin, "owner-test"), ok=False)
+        for label in ("", "a.b", "-bad", "bad-", "a_b", "A", "é", "a" * 64):
+            self.op("init", *self.init_args(f"https://t3-fixture.{label}.workers.dev", label), ok=False)
+        self.assertEqual(list(self.state.iterdir()), [self.state / ".lock"])
+
+    def test_disposable_retry_and_pins(self):
+        keys = self.setup_bundle(DISPOSABLE, "owner-test")
+        config = self.state / "edge/wrangler.toml"
+        journal = self.state / "installation.json"
+        runtime = self.state / "runtime.json"
+        self.assertEqual(json.loads(runtime.read_text())["publicOrigin"], DISPOSABLE)
+        self.assertEqual(len(keys), 6)
+        lines = config.read_text().splitlines()
+        for line in ('name = "t3-fixture"', 'account_id = "' + "a" * 32 + '"',
+                     'PUBLIC_ORIGIN = "' + DISPOSABLE + '"', "workers_dev = true", "preview_urls = false"):
+            self.assertIn(line, lines)
+        before = {p: p.read_bytes() for p in (journal, runtime, config, self.state / "secrets.json")}
+        self.assertEqual(self.setup_bundle(DISPOSABLE, "owner-test"), keys)
+        self.op("init", *self.coordinates, ok=False)
+        self.op("init", *self.init_args(DISPOSABLE, "owner-test", "b" * 32), ok=False)
+        self.op("init", *self.init_args(DISPOSABLE.replace("owner-test", "other"), "other"), ok=False)
+        self.assertTrue(all(p.read_bytes() == data for p, data in before.items()))
+        state = json.loads(journal.read_text())
+        state["identity"]["PUBLIC_ORIGIN"] = DISPOSABLE.replace("owner-test", "other")
+        private(journal, state)
+        self.op("dry-run", ok=False)
+
     def test_setup_retry_and_pins(self):
         self.op("init", *self.coordinates, "--expect-environment", self.pin)
         runtime = self.state / "runtime.json"
+        identity = json.loads((self.state / "installation.json").read_text())["identity"]
+        self.assertNotIn("workers_dev_subdomain", identity)
+        self.op("init", *self.init_args(DISPOSABLE, "owner-test"), "--expect-environment", self.pin, ok=False)
         first = runtime.read_bytes()
         self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(runtime.stat().st_mode), 0o600)
@@ -233,6 +278,9 @@ class OperatorTest(unittest.TestCase):
         self.op("bundle")
         self.assertEqual((self.state / "secrets.json").read_bytes(), keys)
         conf = (self.state / "edge/wrangler.toml").read_text()
+        self.assertIn("workers_dev = false", conf)
+        self.assertIn("preview_urls = false", conf)
+        self.assertIn('PUBLIC_ORIGIN = "' + ORIGIN + '"', conf)
         self.assertIn('name = "t3-fixture"', conf)
         self.assertIn('new_sqlite_classes = ["Installation"]', conf)
         self.assertIn('ENVIRONMENT_ID = "' + ENV_ID + '"', conf)
@@ -438,20 +486,26 @@ print(json.dumps({**receipt, 'bytes': len(raw), 'sha256': a.sha256}))
 
     @unittest.skipUnless(os.environ.get("T3_OPERATOR_WRANGLER"), "set T3_OPERATOR_WRANGLER to a trusted Wrangler")
     def test_wrangler_dry_run(self):
-        keys = self.setup_bundle()
-        env = {"HOME": str(self.root), "PATH": os.environ["PATH"], "CI": "1",
+        for origin, label in ((ORIGIN, None), (DISPOSABLE, "owner-test")):
+            with self.subTest(origin=origin):
+                self.state = self.root / (label or "custom")
+                self.wrangler_dry_run(self.setup_bundle(origin, label))
+
+    def wrangler_dry_run(self, keys):
+        out = self.state / "out"
+        env = {"HOME": str(self.root), "TMPDIR": str(self.root), "PATH": os.environ["PATH"], "CI": "1",
                "WRANGLER_SEND_METRICS": "false", "WRANGLER_LOG_PATH": str(self.root / "wrangler.log")}
         result = subprocess.run([
             os.environ["T3_OPERATOR_WRANGLER"], "deploy", "--dry-run",
-            "--config", self.state / "edge/wrangler.toml", "--outdir", self.root / "out",
+            "--config", self.state / "edge/wrangler.toml", "--outdir", out,
             "--secrets-file", self.state / "secrets.json",
         ], env=env, cwd=self.root, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Installation", result.stdout)
-        self.assertTrue((self.root / "out/worker.js").is_file())
+        self.assertTrue((out / "worker.js").is_file())
         for secret in keys.values():
             self.assertNotIn(secret, result.stdout + result.stderr)
-            for path in (self.root / "out").rglob("*"):
+            for path in out.rglob("*"):
                 if path.is_file():
                     self.assertNotIn(secret.encode(), path.read_bytes())
 

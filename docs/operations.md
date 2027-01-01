@@ -2,14 +2,43 @@
 
 This unofficial installation serves one owner's stock T3 Code 0.1.18 through
 one Cloudflare Worker and one dedicated personal Linux x86-64 Boat machine.
-Bookmark the custom HTTPS origin. Use a trusted Linux operator machine with
+Bookmark the single HTTPS origin. Use a trusted Linux operator machine with
 Python 3.9+, Bash, Git, curl, jq, Rust 1.87+, the official Boat CLI, Node 22+
-and Wrangler with `deploy --secrets-file`. Use a reviewed checkout and an active
-Cloudflare zone you control. The hostname needs to be free of conflicting DNS
+and Wrangler with `deploy --secrets-file`. Use a reviewed checkout. Production
+requires an active Cloudflare zone you control and a custom hostname free of conflicting DNS
 records and Workers routes. Keep operator files outside Git, shell tracing,
 shared terminals and logs. A Boat lease can expire during work. The app has no
 atomic stop-consent interface. [Runtime](../product/runtime/README.md)
 · [Edge](../product/edge/README.md) · [Vault](../product/vault/README.md)
+
+### Optional disposable acceptance on Cloudflare Free
+
+Use only a dedicated personal Free test account, a fresh Worker and Boat
+machine, a new private state directory and synthetic data. Keep production
+credentials, repositories, conversations and provider sessions out of the
+test. Check Free quotas and SQLite Durable Object availability first.
+In Workers & Pages, verify the account ID and its existing workers.dev
+subdomain together. If absent, the owner must separately approve and register
+one in the dashboard or stop. The CLI cannot verify ownership or register it.
+
+For this test only, replace the four assignments from `origin` through
+`origin_args` in step 1 with the following, using your verified values.
+The account label is a single lowercase DNS label, separate from Boat's
+`subdomain`. The only accepted URL in this example is
+`https://t3-check-01.owner-test.workers.dev`.
+
+```bash
+account=0123456789abcdef0123456789abcdef
+worker=t3-check-01
+account_label=owner-test
+origin="https://$worker.$account_label.workers.dev"
+origin_args=(--disposable-workers-dev "$account_label")
+```
+
+Follow steps 1–3 with the same scoped keys and private port. Retry init
+with identical arguments. Switching account, name, origin or mode requires
+fresh state. Skip custom domain attachment and the production recovery
+procedure. This address is tied to the Worker name.
 
 ## 1. Reserve the installation and prepare the release
 
@@ -23,6 +52,7 @@ umask 077
 origin=https://t3.example.com
 account=0123456789abcdef0123456789abcdef
 worker=t3-personal-01
+origin_args=()
 size=small
 boat_cli=(boat --org personal --no-update)
 repo="$PWD"
@@ -91,7 +121,7 @@ jq -e --arg id "$machine" --arg sub "$subdomain" --arg size "$size" --arg name "
     .labels == {project:"t3-boat",task:"personal-t3","t3-incarnation":$name})
 ' "$work/machine.json" > /dev/null
 op init --origin "$origin" --machine "$machine" --subdomain "$subdomain" \
-  --size "$size" --worker "$worker" --account "$account"
+  --size "$size" --worker "$worker" --account "$account" "${origin_args[@]}"
 op dry-run
 ```
 
@@ -220,10 +250,13 @@ failed request blocks the check. It makes no Boat lifecycle call.
 
 The private directory `$state/edge` contains the shipped Wrangler template
 and ES modules. `$state/secrets.json` is the JSON bulk secret file. The
-custom domain is attached separately so a staged deployment cannot move an
-existing bookmark. Leave Workers Dev and preview URLs disabled. Disable edge
-caching for the hostname. Use an authenticated Cloudflare session only for
-approved deploys and dashboard changes.
+production custom domain is attached separately. Verify the generated name,
+account ID and single `PUBLIC_ORIGIN`. Production keeps `workers_dev = false`.
+Disposable acceptance sets `workers_dev = true` and **deploy publishes that
+address immediately**. Both require `preview_urls = false`. Disable edge
+caching for the hostname. Before any owner-approved deploy, require successful
+`op ready` and Wrangler dry run, and recheck the authenticated account and
+its subdomain. Stop on any mismatch or registration prompt.
 
 ```bash
 config="$state/edge/wrangler.toml"
@@ -236,7 +269,9 @@ wr deploy --config "$config" --secrets-file "$state/secrets.json"
 
 If deployment is uncertain, inspect the exact Worker, active version, six
 secret binding names and SQLite `INSTALLATION` binding in Cloudflare. Resolve
-the result before issuing another deploy. In **Workers & Pages**, select the
+the result before issuing another deploy. For disposable acceptance, verify
+the sole trigger is the exact workers.dev origin, previews are off and TLS
+is ready before sending any key. For production, in **Workers & Pages**, select the
 Worker, then **Settings → Domains & Routes → Add → Custom Domain**. Enter the
 host part of `$origin` and wait for TLS. Confirm this exact service owns the
 hostname and no preview or default hostname is exposed.
@@ -274,6 +309,17 @@ naturally archived lease, confirm an anonymous visit leaves Boat archived
 and one signed-in document visit gets back to the same usable thread. If the
 browser requires it, click **Retry** once. Check Boat's period history for the
 single new period. A ready VM alone is insufficient.
+
+**Disposable cleanup, including failed tests.** Close clients, pause and
+confirm status if reachable. Check holds, machine identity and the issued
+key ID in Boat's inventory. Revoke that test key and verify its removal
+using the retirement commands below. Remove the test Worker and its bindings,
+verify the endpoint no longer serves the app, and revoke any test Cloudflare
+token. With owner approval, remove the private port and disposable machine,
+including snapshots. Confirm provider inventories before discarding receipts.
+Clear the test browser profile, pairing links, staged files and private test
+state including all key copies. Resolve uncertain outcomes by readback before
+retrying cleanup.
 
 ## Pause, resume and diagnose
 
