@@ -360,6 +360,17 @@ class AcceptanceTests(unittest.TestCase):
         receipts["trials"][0]["recovery"]["restored"]["later_write_present"] = True
         self.run_cli(receipts, "recovery", fail="later_write")
 
+    def test_catalog_generations_are_positive_and_may_have_gaps(self):
+        for scope in ("recovery", "full"):
+            receipts = bundle(scope)
+            first = receipts["trials"][0]["recovery"]["catalog"][0]
+            with self.subTest(scope=scope, generations=[2, 5]):
+                first["number"] = 2
+                self.run_cli(receipts, scope)
+            with self.subTest(scope=scope, generations=[0, 5]):
+                first["number"] = 0
+                self.run_cli(receipts, scope, fail="generation")
+
     def test_restore_latest_wrong_archive_and_independence(self):
         cases = [
             ("generation", lambda r: r["catalog"].reverse()),

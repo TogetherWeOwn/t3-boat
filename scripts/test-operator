@@ -329,15 +329,20 @@ machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
             self.assertEqual(result.returncode == 0, ok, result.stderr)
             self.assertEqual(result.stdout, "init\ndry-run\n" if ok else "")
 
+        for wrapper in ({}, {"ok": True}, {"type": "sandbox.info"}, {"ok": True, "type": "sandbox.info"}):
+            with self.subTest(wrapper=wrapper):
+                check(json.dumps({**info, **wrapper}), ok=True)
+                check(json.dumps({**info, **wrapper}), status=1)
         good = json.dumps(info)
-        check(good, ok=True)
-        check(json.dumps({**info, "ok": True}), ok=True)
-        check(good, status=1)
-        for data in ("", "{", "{}", good + "\n" + good):
+        for data in ("", "{", "{}", "null", "[]", good + "\nnull", good + "\n" + good):
             check(data)
         for value in (False, None, 1, "true", [], {}):
-            check(json.dumps({**info, "ok": value}))
-        for patch in ({"error": NOISE}, {"ok": True, "error": NOISE}, {"sandbox": None}):
+            check(json.dumps({**info, "ok": value, "type": "sandbox.info"}))
+        for value in ("limits.info", None, True, 1, [], {}):
+            check(json.dumps({**info, "ok": True, "type": value}))
+        check(json.dumps({"ok": True, "type": "sandbox.info"}))
+        for patch in ({"error": NOISE}, {"ok": True, "error": NOISE},
+                      {"ok": True, "type": "sandbox.info", "extra": None}, {"sandbox": None}):
             check(json.dumps({**info, **patch}))
         check(json.dumps({"sandbox": {k: v for k, v in sandbox.items() if k != "team"}}))
         for patch in ({"team": "other"}, {"access": "member"}, {"id": OTHER_ID}, {"type": "default"},
@@ -349,6 +354,9 @@ machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
         with serve(provider) as port:
             del provider.machine_response["ok"]
             self.op("boat-check", "start", "--holds", self.holds, port=port, ok=False)
+            provider.machine_response["type"] = "sandbox.info"
+            self.op("boat-check", "start", "--holds", self.holds, port=port, ok=False)
+            del provider.machine_response["type"]
             provider.machine_response["ok"] = True
             del provider.limits["ok"]
             self.op("boat-check", "start", "--holds", self.holds, port=port, ok=False)
@@ -357,7 +365,7 @@ machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
             provider.machine.update(state="running", archiveAfter=utc(900))
             self.op("boat-check", "running", "--holds", self.holds, port=port, ok=False)
             machine = ("GET", f"/api/v1/sandboxes/{MACHINE}")
-            self.assertEqual(provider.calls, [machine] + [machine, ("GET", "/api/v1/limits")] * 2)
+            self.assertEqual(provider.calls, [machine] * 2 + [machine, ("GET", "/api/v1/limits")] * 2)
             # The automatic REST contract does not require the trial CLI's snapshots or health fields.
             provider.limits["keepGoing"]["mode"] = "fail"
             self.assertEqual(self.op("boat-check", "running", "--holds", self.holds, port=port)["machine"], "running")

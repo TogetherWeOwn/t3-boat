@@ -141,8 +141,10 @@ result stays blocked.
 
 Set `machine` and `subdomain` from the exact `boat info` result. Run the
 following chain in the personal owner session. The CLI must exit successfully
-and return one object containing `sandbox` alone or with `ok: true`. The
-operator still requires explicit `ok: true` from the raw Boat REST API.
+and return one object containing `sandbox`. Its only optional fields are `ok`,
+which must be boolean `true` when present, and `type`, which must be
+`"sandbox.info"` when present. The operator still requires the raw Boat REST API
+to return `ok` explicitly as boolean `true`.
 Confirm the local hold lists and the current included capacity before key
 issuance and each subsequent Boat write. Do not copy credentials to the VM
 as environment variables.
@@ -154,8 +156,10 @@ subdomain=your-exact-boat-subdomain
 jq -e --slurp --arg id "$machine" --arg subdomain "$subdomain" --arg size "$size" --arg name "$worker" '
   select(length == 1) | .[0] |
   type == "object" and
-  (keys == ["sandbox"] or (keys == ["ok","sandbox"] and .ok == true)) and
-  (.sandbox | has("team") and .team == null and .access == "owner" and
+  has("sandbox") and (keys - ["sandbox","ok","type"] == []) and
+  ((has("ok") | not) or .ok == true) and
+  ((has("type") | not) or .type == "sandbox.info") and
+  (.sandbox | type == "object" and has("team") and .team == null and .access == "owner" and
     .id == $id and .type == $size and .subdomain == $subdomain and
     .labels == {project:"t3-boat",task:"personal-t3","t3-incarnation":$name})
 ' "$work/machine.json" > /dev/null &&

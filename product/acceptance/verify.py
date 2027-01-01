@@ -271,13 +271,13 @@ def recovery_check(trial, after):
     r = trial["recovery"]
     baseline, catalog, restored = r["baseline"], r["catalog"], r["restored"]
     baseline_ms = observes(baseline, trial, "direct", "restore_baseline")
-    require(len(catalog) >= 2, "generation")
+    require(len(catalog) >= 2 and all(g["number"] > 0 for g in catalog), "generation")
     for field in ("number", "verified_at"):
         ordered("generation", *(g[field] for g in catalog))
     require(unique([g["digest"] for g in catalog]), "generation")
     latest = catalog[-1]
-    require(latest["number"] > 0 and restored["number"] == latest["number"]
-            and restored["digest"] == latest["digest"], "generation")
+    require(restored["number"] == latest["number"] and restored["digest"] == latest["digest"],
+            "generation")
 
     later, wrong, new = r["later_write"], r["wrong"], r["next_write"]
     ordered("restore_order", after, baseline["start"], baseline["end"], catalog[0]["verified_at"])

@@ -7,6 +7,11 @@ state, and recovery archives on local or other purpose-built storage. T3's
 home, state, and projects stay under `/srv/t3-boat/data`. Use the bucket mount by
 its explicit path, `/srv/t3-boat-files/mount`.
 
+The optional mount is for reading files through T3. The app service uses
+`ProtectSystem=strict` with `ReadWritePaths=/srv/t3-boat/data`, leaving the
+mount path read-only in the service's filesystem view. The isolated writer
+checks below run as `t3-app` from a host shell in the host mount namespace.
+
 ## Set up on the dedicated host
 
 Use trusted Linux builds of rclone 1.70.3 and FUSE 3 with systemd. The unit
@@ -82,24 +87,52 @@ if you need to restore it.
 
 ```sh
 sudo systemctl daemon-reload
-sudo systemctl start t3-boat-files.service
+```
+
+## Start or remount
+
+Keep the parent closed and the app and relay stopped. Exit all remaining
+`t3-app` shells and jobs. Start the files service manually and run the guard.
+
+```sh
+sudo systemctl start t3-boat-files.service &&
 sudo /usr/local/libexec/t3-boat-files-check guard
 ```
 
-Run the first guard with the parent closed, `t3-boat-app.service` stopped, and
-all `t3-app` processes stopped.
-After a clean check, open the parent with
-`sudo chmod 0711 /srv/t3-boat-files` and start `t3-boat-app.service` when needed.
-Start the files service manually. The startup check records the mount
-generation. If registration fails, leave the parent closed while the daemon
-drains. A different mount under a running service requires investigation and a
-controlled startup.
+The files service records the mount generation at startup. If registration
+fails, leave the parent closed while the daemon drains. A different mount
+under a running service requires investigation and a controlled startup.
+
+### Resume T3
+
+To make the mount available, require a clean guard and open the parent with
+`sudo chmod 0711 /srv/t3-boat-files`. To resume with the mount offline, leave
+the parent closed after a successful unmount and preflight.
+
+Start the relay. Systemd starts `t3-boat-app.service` and runs the authenticated
+workspace startup check in `t3-boat-check.service` before the relay starts.
+
+```sh
+sudo systemctl start t3-boat-runtime.service &&
+sudo systemctl is-active --quiet t3-boat-app.service &&
+sudo systemctl is-active --quiet t3-boat-runtime.service &&
+sudo systemctl show -p Result -p ExecMainStatus t3-boat-check.service
+```
+
+Require the chain to succeed and the check to show `Result=success` and
+`ExecMainStatus=0`. On the operator machine, run `op ready` from the
+[private port setup](operations.md#2-install-bootstrap-and-publish-the-private-port)
+to confirm the authenticated relay reports the pinned T3 identity and version.
+Resume use only after these checks pass. If any check fails, close the parent,
+stop the relay and app, and follow [startup and recovery](../product/runtime/README.md#startup-and-recovery)
+before retrying from the appropriate mount check.
 
 ## Drain and unmount before maintenance
 
 1. Stop submitting work, let T3 tasks finish and close file handles. Close the
    parent with `sudo chmod 0710 /srv/t3-boat-files`. Stop
-   `t3-boat-app.service` and exit any remaining shells or jobs using `t3-app`.
+   both services with `sudo systemctl stop t3-boat-runtime.service t3-boat-app.service`
+   and exit any remaining shells or jobs using `t3-app`.
    Closing the parent denies new path lookups. Stopping existing processes
    releases descriptors and working directories they may already hold. Keep
    the parent closed, leave the app stopped, and serialize any root actions on
@@ -117,8 +150,9 @@ controlled startup.
    daemon and cache intact and investigate holders before repeating the guard.
    After it succeeds, run `sudo systemctl stop t3-boat-files.service` and
    `sudo /usr/local/libexec/t3-boat-files-check preflight` to confirm that the
-   protected empty directory is exposed again. Keep the parent closed until
-   the next verified start.
+   protected empty directory is exposed again. Keep the parent closed and
+   follow [Start or remount](#start-or-remount) to restore mount access or
+   [Resume T3](#resume-t3) to run with the mount offline.
 
 The guard checks the systemd invocation, recorded FUSE and cache identities,
 the Unix socket's rclone peer, the configured VFS, the access gate, the stopped
@@ -133,7 +167,8 @@ auto-stop, sleep, or a reboot. There is no atomic consent hook.
 
 ## Recover after failure
 
-Keep the parent closed. Check `systemctl status t3-boat-files.service` and
+Keep the parent closed and the app and relay stopped. Check
+`systemctl status t3-boat-files.service` and
 `journalctl -u t3-boat-files.service` locally for the failure. For an offline
 bucket or stalled upload, restore the original bucket access and let the
 running service retry. For cache pressure, keep all dirty data and metadata.
@@ -150,28 +185,35 @@ rclone can reload outstanding writes. Review missing or malformed metadata
 against the preserved copy and bucket objects. If uncertain, keep access closed
 and recover the affected files explicitly under new keys first. Confirm
 important uploaded contents through an independent backend read before
-releasing the snapshot or resuming access.
+releasing the snapshot. Run the guard and follow [Resume T3](#resume-t3)
+before resuming access.
 
 ## Opt-in acceptance
 
 - Start with a disposable test file and a dedicated private test bucket already
-  under your control. With the service stopped and the parent temporarily open,
-  verify as `t3-app` that listing the mount directory and creating a file there
-  both fail. Close the parent again before startup.
-- Start the files service and run the guard with T3 stopped. Open access and
-  exercise create, read, and rename as `t3-app`. Open the file by its explicit
-  mount path in T3. Verify the renamed file and its contents through an
-  independent `rclone cat` of the bucket object.
-- Stop the app service and open that file read/write in a separate `t3-app`
-  process without closing the descriptor. Close the parent. Run the guard and
-  expect a veto even after upload counts reach zero. Close the descriptor and
-  terminate the remaining app processes.
-- With a disposable write still queued, expect a veto. After upload, confirm the
-  contents remotely and expect a clean check. With access closed, also test a
-  missing disposable health marker and expect a veto. Restore it and recheck.
+  under your control. With the files service, app and relay stopped and the
+  parent temporarily open, verify from the host as `t3-app` that listing the
+  mount directory and creating a file there both fail. Close the parent again
+  before startup.
+- Start the files service and run the guard with the app and relay stopped.
+  Open the parent for the host test. Create, read and rename the file as
+  `t3-app` from the host shell. Verify the renamed file and its contents through
+  an independent `rclone cat` of the bucket object. Exit the host test processes,
+  close the parent and rerun the guard. Follow [Resume T3](#resume-t3), then
+  open the file for reading by its explicit mount path in T3.
+- Quiesce T3 and stop the app and relay. With the parent temporarily open for
+  this test, open that file read/write in a separate host `t3-app` process.
+  Close the parent while the descriptor remains open. Run the guard and expect
+  a veto even after upload counts reach zero. Close the descriptor and exit
+  the host test process.
+- With a disposable host write still queued, close the parent and exit the
+  writer. Expect a guard veto. After upload, confirm the contents remotely and
+  expect a clean check. With access closed, also test a missing disposable
+  health marker and expect a veto. Restore it and recheck.
 - Complete the normal unmount above. Verify that absent-mount reads and writes
-  fail as `t3-app` even with the parent open. Close it, remount with the same
-  cache, and verify the uploaded file and the new generation.
+  fail from the host as `t3-app` even with the parent temporarily open. Close
+  it, remount with the same cache, and run the guard against the new generation.
+  Follow [Resume T3](#resume-t3) and read the uploaded file through T3.
 
 `scripts/test-files` exercises the checker offline with synthetic Linux mount
 state, private RC responses, cache files, and process inputs. The opt-in checks
