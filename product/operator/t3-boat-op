@@ -204,14 +204,16 @@ def save(root, state):
 
 def gateway_files(root, state):
     write_private(root / "owner-key", (state["keys"]["OWNER_KEY"] + "\n").encode(), replace=True)
-    if {"BOAT_API_KEY", "BOAT_PORT_AUTH"} <= state["keys"].keys():
-        write_private(root / "secrets.json", json_bytes(state["keys"]), replace=True)
+    trial = "trialUntil" in state
+    if trial or {"BOAT_API_KEY", "BOAT_PORT_AUTH"} <= state["keys"].keys():
+        write_private(root / "secrets.json", json_bytes(state["keys"]), replace=not trial)
 
 
 def bundle(root, state):
     require(state.get("environment") is not None, "pin the bootstrapped environment first")
-    require({"BOAT_API_KEY", "BOAT_PORT_AUTH"} <= state["keys"].keys(),
-            "import the Boat API key and private port receipt first")
+    if "trialUntil" not in state:
+        require({"BOAT_API_KEY", "BOAT_PORT_AUTH"} <= state["keys"].keys(),
+                "import the Boat API key and private port receipt first")
     identity = state["identity"]
     edge = ROOT / "product/edge"
     template, count = re.subn(r'\Aname = "[^"\n]+"\n', f'name = "{identity["worker"]}"\n',
@@ -224,6 +226,8 @@ def bundle(root, state):
     variables = {name: identity[name] for name in
                  ("PUBLIC_ORIGIN", "BOAT_ORIGIN", "BOAT_MACHINE_ID", "BOAT_MACHINE_SIZE")}
     variables["ENVIRONMENT_ID"] = state["environment"]
+    if "trialUntil" in state:
+        variables["BOAT_TRIAL_UNTIL"] = state["trialUntil"]
     config += "".join(f"{name} = {json.dumps(value)}\n" for name, value in sorted(variables.items()))
     target = root / "edge"
     files = {"wrangler.toml": config.encode()}
@@ -372,18 +376,23 @@ def timestamp(value):
     return -1
 
 
-def check_capacity(limits, now, starting):
+def check_included(limits, now, seconds, modes):
     plan = limits.get("planIncluded")
     keep = limits.get("keepGoing")
     remaining = limits.get("subscriptionRemainingSeconds")
-    require(limits.get("ok") is True and all(limits.get(k) is None for k in ("team", "teamId", "teamRole", "nextSeat"))
+    require(all(limits.get(k) is None for k in ("team", "teamId", "teamRole", "nextSeat"))
             and (limits.get("linearSeats") is None or integer(limits["linearSeats"], 0, 0))
             and isinstance(keep, dict)
-            and keep.get("enabled") is False and keep.get("mode") in (None, "fail")
-            and (remaining is None or integer(remaining, MARGIN))
+            and keep.get("enabled") is False and keep.get("mode") in modes
+            and (remaining is None or integer(remaining, seconds))
             and isinstance(plan, dict) and number(plan.get("vmHoursRemaining"))
-            and plan["vmHoursRemaining"] * 3600 >= MARGIN
-            and timestamp(plan.get("periodEnd")) > now + MARGIN, "included Boat capacity unconfirmed")
+            and plan["vmHoursRemaining"] * 3600 >= seconds
+            and timestamp(plan.get("periodEnd")) > now + seconds, "included Boat capacity unconfirmed")
+
+
+def check_capacity(limits, now, starting):
+    require(limits.get("ok") is True, "included Boat capacity unconfirmed")
+    check_included(limits, now, MARGIN, (None, "fail"))
     if starting:
         starts = limits.get("starts")
         quote = limits.get("nextStartDollars")
@@ -394,9 +403,7 @@ def check_capacity(limits, now, starting):
                         for window in ("minute", "hour", "day")), "included Boat start unconfirmed")
 
 
-def boat_check(state, holds, purpose, key=None):
-    identity = state["identity"]
-    machine = identity["BOAT_MACHINE_ID"]
+def check_holds(holds, machine):
     try:
         lines = read_private(holds).decode("ascii").splitlines()
     except UnicodeError:
@@ -404,25 +411,41 @@ def boat_check(state, holds, purpose, key=None):
     held = [line.partition("#")[0].strip() for line in lines]
     require(all(not entry or matches(ID, entry) for entry in held), "invalid hold list")
     require(machine not in held, "Boat machine is held")
-    secret = key or state["keys"].get("BOAT_API_KEY")
-    require(secret is not None, "import the Boat API key first")
-    headers = bearer(secret)
-    body = get_json(f"{BOAT_API}/sandboxes/{machine}", headers, "Boat machine read")
-    sandbox = body.get("sandbox")
+
+
+def check_machine(identity, sandbox):
     labels = {"project": "t3-boat", "task": "personal-t3", "t3-incarnation": identity["worker"]}
-    require(body.get("ok") is True and isinstance(sandbox, dict)
-            and sandbox.get("id") == machine and sandbox.get("labels") == labels
+    require(isinstance(sandbox, dict)
+            and sandbox.get("id") == identity["BOAT_MACHINE_ID"] and sandbox.get("labels") == labels
             and "team" in sandbox and sandbox["team"] is None and sandbox.get("access") == "owner"
             and all(sandbox.get(field) is None for field in ("teamId", "teamRole", "visibility", "dataExpiredAt"))
             and sandbox.get("type") == identity["BOAT_MACHINE_SIZE"]
             and f'https://{sandbox.get("subdomain")}-8787.on.boat.dev' == identity["BOAT_ORIGIN"]
             and number(sandbox.get("billingMultiplier")) and 0 < sandbox["billingMultiplier"] <= 1
             and type(sandbox.get("snapshotAvailable")) is bool, "Boat ownership or machine pin differs")
-    now = dt.datetime.now(dt.timezone.utc).timestamp()
     stop = sandbox.get("stop")
     require(stop is None or (isinstance(stop, dict) and stop.get("status") in ("completed", "failed", "superseded")),
             "Boat stop has not settled")
-    live = sandbox.get("state") in ("ready", "idle", "running") and timestamp(sandbox.get("archiveAfter")) > now
+    return stop
+
+
+def running_until(sandbox):
+    return timestamp(sandbox.get("archiveAfter")) if sandbox.get("state") in ("ready", "idle", "running") else -1
+
+
+def boat_check(state, holds, purpose, key=None):
+    identity = state["identity"]
+    machine = identity["BOAT_MACHINE_ID"]
+    check_holds(holds, machine)
+    secret = key or state["keys"].get("BOAT_API_KEY")
+    require(secret is not None, "import the Boat API key first")
+    headers = bearer(secret)
+    body = get_json(f"{BOAT_API}/sandboxes/{machine}", headers, "Boat machine read")
+    require(body.get("ok") is True, "Boat ownership or machine pin differs")
+    sandbox = body.get("sandbox")
+    stop = check_machine(identity, sandbox)
+    now = dt.datetime.now(dt.timezone.utc).timestamp()
+    live = running_until(sandbox) > now
     archived = (sandbox.get("state") == "archived" or
                 (sandbox.get("state") == "stopped" and stop and stop["status"] == "completed"
                  and sandbox.get("archiveAfter") is None))
@@ -444,6 +467,58 @@ def readiness(state):
     }, "private runtime")
     require(body == {"ok": True, "environmentId": state["environment"], "version": "0.1.18"}
             and body["ok"] is True, "runtime identity or version differs")
+
+
+def utc_millis(seconds):
+    instant = dt.datetime.fromtimestamp(seconds, dt.timezone.utc)
+    return instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def trial_read(command, argument):
+    result = subprocess.run(["boat", "--org", "personal", "--no-update", command, argument, "--json"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=15, check=False)
+    require(result.returncode == 0, "Boat CLI read failed")
+    body = decode(result.stdout)
+    # Unlike REST, the CLI can omit ok. Never infer success from a partial error response.
+    kind = "sandbox.info" if command == "info" else "limits.info"
+    require(isinstance(body, dict) and body.get("ok", True) is True
+            and not body.keys() & {"error", "errors", "success"}
+            and body.get("type", kind) == kind, "unexpected Boat CLI response")
+    return body
+
+
+def trial_bundle(root, state, holds):
+    identity = state["identity"]
+    machine = identity["BOAT_MACHINE_ID"]
+    require(holds.is_absolute(), "use an absolute trial hold list")
+    if "trialUntil" not in state:
+        require(not any(os.path.lexists(root / name) for name in ("edge", "secrets.json", "secrets-next.json")),
+                "trial requires fresh installation outputs")
+    check_holds(holds, machine)
+    info = trial_read("info", machine)
+    require(info.keys() - {"ok", "type"} == {"sandbox"}, "unexpected Boat CLI info wrapper")
+    sandbox = info["sandbox"]
+    stop = check_machine(identity, sandbox)
+    require(isinstance(sandbox.get("subdomain"), str) and sandbox.get("snapshots", True) is True
+            and sandbox.get("error") is None and (not stop or stop["status"] != "failed"),
+            "trial machine health unconfirmed")
+    expires = running_until(sandbox)
+    now = dt.datetime.now(dt.timezone.utc).timestamp()
+    require(expires > now, "trial requires a running Boat lease")
+    limits = trial_read("limits", "--all")
+    check_included(limits, now, math.ceil(expires - now), ("fail", "wallet"))
+    require(expires > dt.datetime.now(dt.timezone.utc).timestamp(), "trial lease expired")
+    readiness(state)
+    check_holds(holds, machine)
+
+    # Pin before publishing either file so interruption cannot buy another window.
+    now = dt.datetime.now(dt.timezone.utc).timestamp()
+    latest = min(expires, now + 1800)
+    until = state.setdefault("trialUntil", utc_millis(latest))
+    require(now < timestamp(until) <= latest, "trial expired or lease shortened")
+    save(root, state)
+    bundle(root, state)
 
 
 def verify_gateway(state, selected, rejected=None):
@@ -592,7 +667,7 @@ def arguments():
         commands.add_parser(command)
     gate = commands.add_parser("boat-check")
     gate.add_argument("purpose", choices=("running", "start", "archived", "activate"))
-    for command in ("unpause", "rotate-stage", "rotate-finish"):
+    for command in ("trial-bundle", "unpause", "rotate-stage", "rotate-finish"):
         sub = commands.add_parser(command)
         sub.add_argument("--holds", required=True, type=Path)
         if command.startswith("rotate-"):
@@ -638,6 +713,20 @@ def run(args, root):
             and ("BOAT_API_KEY" not in keys or matches(r"boat_[!-~]{1,2043}", keys["BOAT_API_KEY"]))
             and ("BOAT_PORT_AUTH" not in keys or matches(PORT_TOKEN, keys["BOAT_PORT_AUTH"])),
             "invalid private key state")
+    trial = "trialUntil" in state
+    if trial or command == "trial-bundle":
+        require("workers_dev_subdomain" in identity and identity["expected"] is None and environment
+                and set(keys) == {*names, "BOAT_PORT_AUTH"}
+                and "rotation" not in state and "finishedRotations" not in state,
+                "trial requires fresh disposable state, pin and private port without a Boat API key")
+    if trial:
+        until = timestamp(state["trialUntil"])
+        require(until > 0 and utc_millis(until) == state["trialUntil"], "invalid trial deadline")
+        if command in ("status", "pause"):
+            return control(state, command)
+        require(command in ("trial-bundle", "dry-run", "ready"), "command unavailable for trial installations")
+        if command == "trial-bundle":
+            require(until > dt.datetime.now(dt.timezone.utc).timestamp(), "trial expired")
     if command == "init":
         write_private(root / "runtime.json", json_bytes({
             "publicOrigin": identity["PUBLIC_ORIGIN"], "boatOrigin": identity["BOAT_ORIGIN"],
@@ -662,6 +751,8 @@ def run(args, root):
                 "privatePort": "BOAT_PORT_AUTH" in keys, "rotation": state.get("rotation", {}).get("result")}
     elif command == "bundle":
         bundle(root, state)
+    elif command == "trial-bundle":
+        trial_bundle(root, state, args.holds)
     elif command == "ready":
         readiness(state)
     elif command == "boat-check":
