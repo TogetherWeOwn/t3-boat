@@ -271,6 +271,10 @@ test("owner document headers on T3 service routes never request a resume or a re
   h.running(-1000);
   await unavailable(session);
   h.running();
+  h.readyStatus = 502;
+  await unavailable(session);
+  assert.equal(h.path("/api/auth/session").length, 0);
+  h.readyStatus = 200;
   for (const path of [session, descriptor]) {
     const response = await h.request(path, owner);
     assert.equal(response.status, 200);
@@ -474,6 +478,21 @@ test("simultaneous visits coalesce, lost resume survives restart, and readiness 
   assert.equal(h.path("/api/mutate", "POST").length, 1);
 });
 
+test("rejected readiness credentials and wrong runtime identity stop automatic retries", async t => {
+  const h = await harness(t);
+  const { cookie } = await h.login();
+  h.running();
+  for (const code of [401, 403, 200]) {
+    h.readyStatus = code;
+    if (code === 200) h.readiness.environmentId = "wrong";
+    const response = await h.request("/", requestAs(cookie, doc));
+    assert.equal(response.status, 503);
+    assert.doesNotMatch(await response.text(), /id="retry-status"/);
+  }
+  assert.equal(h.path("/_t3/ready").length, 3);
+  assert.equal(h.path("/").length, 0);
+});
+
 for (const status of [200, 202]) {
   test(`resume HTTP ${status} requires a live Boat readback and readiness`, async t => {
     const h = await harness(t);
@@ -483,10 +502,28 @@ for (const status of [200, 202]) {
     assert.equal(h.path(sandbox).length, 2);
     assert.equal(h.path("/_t3/ready").length, 0);
     h.running();
-    h.readyStatus = 503;
-    assert.equal((await h.request("/", requestAs(cookie, doc))).status, 503);
+    const receipt = async () => (await (await h.operator("status")).json()).resume;
+    const pending = await receipt();
+    assert.equal(pending.status, status);
+    assert.equal(pending.confirmedAt, null);
+    for (const code of [503, 502, 504, 502]) {
+      h.readyStatus = code;
+      const waiting = await h.request("/", requestAs(cookie, doc));
+      assert.equal(waiting.status, 503);
+      assert.equal(waiting.headers.get("retry-after"), "5");
+      const html = await waiting.text();
+      assert.ok(html.includes('id="retry-status"'), `no automatic retry after ${code}`);
+      assert.match(html, /const retryWindow = 420000;/);
+      assert.deepEqual(await receipt(), pending);
+    }
+    assert.equal(h.path("/").length, 0);
     h.readyStatus = 200;
-    assert.equal((await h.request("/", requestAs(cookie, doc))).status, 200);
+    const ready = await h.request("/", requestAs(cookie, doc));
+    assert.equal(ready.status, 200);
+    assert.equal(await ready.text(), "app /");
+    const confirmed = await receipt();
+    assert.ok(confirmed.confirmedAt);
+    assert.deepEqual(confirmed, { ...pending, confirmedAt: confirmed.confirmedAt });
     assert.equal(h.path(sandbox + "/resume", "POST").length, 1);
   });
 }
@@ -1042,11 +1079,13 @@ test("trial login, local controls and repeated stock pairing visits never reach 
   h.readiness.version = "0.1.19";
   assert.equal((await h.request("/ws", requestAs(cookie, { upgrade: "websocket" }))).status, 503);
   h.readiness.version = "0.1.18";
-  h.readyStatus = 503;
-  const waiting = await h.request(target, requestAs(cookie, doc));
-  assert.equal(waiting.status, 503);
-  assert.doesNotMatch(await waiting.text(), /starting|getting ready|id="retry-status"/);
-  assert.deepEqual(h.trace.map(r => new URL(r.url).pathname), Array(3).fill("/_t3/ready"));
+  for (const code of [502, 503, 504]) {
+    h.readyStatus = code;
+    const waiting = await h.request(target, requestAs(cookie, doc));
+    assert.equal(waiting.status, 503);
+    assert.doesNotMatch(await waiting.text(), /starting|getting ready|id="retry-status"/);
+  }
+  assert.deepEqual(h.trace.map(r => new URL(r.url).pathname), Array(5).fill("/_t3/ready"));
 
   h.readyStatus = 200;
   for (let i = 0; i < 3; i++) {
@@ -1104,7 +1143,9 @@ test("expired trial refuses runtime even on cold start and keeps status, pause a
   const h = await trialHarness(t, settings);
   const { cookie } = await h.login();
   for (const headers of [doc, {}, { upgrade: "websocket" }]) {
-    assert.equal((await h.request("/", requestAs(cookie, headers))).status, 503);
+    const response = await h.request("/", requestAs(cookie, headers));
+    assert.equal(response.status, 503);
+    assert.doesNotMatch(await response.text(), /id="retry-status"/);
   }
   const lease = await h.request("/_t3/lease", requestAs(cookie));
   assert.match(await lease.text(), /trial has expired/);

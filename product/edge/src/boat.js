@@ -127,7 +127,7 @@ export async function runtimeReady(conf) {
   if (response.status !== 200 ||
       !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) {
     void response.body?.cancel().catch(() => {});
-    if (response.status === 503) return false;
+    if ([502, 503, 504].includes(response.status)) return false;
     throw new Error("Unrecognized runtime response");
   }
   const result = JSON.parse(await boundedText(response, 1024));

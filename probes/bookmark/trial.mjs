@@ -65,14 +65,16 @@ function controlPlane() {
   const boatCalls = [], portCalls = [];
   const resume = "POST " + sandboxPath + "/resume";
   const failures = [];
+  const relay = { ready: false };
   return {
-    machine, boatCalls, portCalls, failures, resume,
+    machine, boatCalls, portCalls, failures, resume, relay,
     async fetch(request) {
       try {
         const url = new URL(request.url);
         const call = request.method + " " + url.pathname;
         if (url.origin === "http://fixture.invalid") {
           portCalls.push(call);
+          if (!relay.ready && call === "GET /_t3/ready") return new Response("Bad Gateway", { status: 502 });
           return new Response(null, { status: 204 });
         }
         boatCalls.push(call);
@@ -212,6 +214,11 @@ async function trial() {
   assert.deepEqual(boat.portCalls, []);
   console.log("PASS owner sign-in and two waiting visits preserved both URLs and issued one resume");
 
+  Object.assign(boat.machine, { state: "running", archiveAfter: iso(900_000) });
+  await until("private ingress 502", () => boat.portCalls.includes("GET /_t3/ready"));
+  assert.ok(boat.portCalls.every(call => call === "GET /_t3/ready"));
+  console.log("PASS automatic document retry reached delayed private ingress (502)");
+
   start(s.stock, stockArgs, { env: s.stockEnv, cwd: s.project });
   start(s.runtime, ["serve", config, "environment-id"], { env: s.stockEnv });
   await until("real private runtime readiness", async () => {
@@ -223,7 +230,7 @@ async function trial() {
       return response.ok && (await response.json()).environmentId === environmentId;
     } catch { return false; }
   });
-  Object.assign(boat.machine, { state: "running", archiveAfter: iso(900_000) });
+  boat.relay.ready = true;
 
   await until("stock browser pairing HTTP response", () => owner.network.some(event =>
     event.method === "Network.responseReceived" && event.response.status === 200 &&

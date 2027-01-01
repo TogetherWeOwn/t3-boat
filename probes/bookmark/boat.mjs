@@ -11,7 +11,8 @@ export default {
         (headers.has("origin") && headers.get("origin") !== env.BOAT_ORIGIN)) {
       return new Response(null, { status: 403 });
     }
-    await env.CONTROL.fetch("http://fixture.invalid" + url.pathname, { method: request.method });
+    const port = await env.CONTROL.fetch("http://fixture.invalid" + url.pathname, { method: request.method });
+    if (!port.ok) return port;
     // The external service is pinned to the loopback Rust listener. Leave
     // the private Host, headers, body and WebSocket upgrade intact.
     return env.RUNTIME.fetch(request);
