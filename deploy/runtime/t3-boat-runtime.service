@@ -1,7 +1,7 @@
 [Unit]
 Description=Private T3 Code Boat runtime
-Requires=t3-boat-app.service
-After=t3-boat-app.service
+Requires=t3-boat-app.service t3-boat-check.service
+After=t3-boat-app.service t3-boat-check.service
 PartOf=t3-boat-app.service
 
 [Service]

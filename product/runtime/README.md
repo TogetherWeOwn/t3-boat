@@ -11,7 +11,7 @@ This is an unofficial single-owner host for stock T3 Code **0.1.18** on a dedica
    cargo build --release --locked --manifest-path product/runtime/Cargo.toml
    ```
 
-2. Stage the resulting `t3-boat-runtime` binary and the official `t3-0.1.18-linux-x64.tar.gz` on the dedicated machine. Use systemd with file credentials and the `%d` credential-directory specifier, Bash, GNU core utilities/tar/diff, `awk`, `flock`, `runuser`, `useradd`, and `ss`. Run the installer from a trusted copy of `deploy/runtime`, with the two unit files and `t3-policy.json` beside it. The installer copies and verifies the archive before extraction. It refuses to overwrite different installed files, including an existing T3 policy. [Official T3 Code v0.1.18 release](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18)
+2. Stage the resulting `t3-boat-runtime` binary and the official `t3-0.1.18-linux-x64.tar.gz` on the dedicated machine. Use systemd with file credentials, the `%d` credential-directory specifier and a system bus, Python 3, Bash, GNU core utilities/tar/diff, `awk`, `flock`, `runuser`, `useradd`, and `ss`. Run the installer from a trusted copy of `deploy/runtime`, with all three unit files, `check.py` and `t3-policy.json` beside it. The installer copies and verifies the archive before extraction. It refuses to overwrite different installed files, including an older relay unit or an existing T3 policy. [Official T3 Code v0.1.18 release](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18)
 
    ```sh
    sudo deploy/runtime/install.sh install "$CARGO_TARGET_DIR/release/t3-boat-runtime" \
@@ -30,7 +30,7 @@ This is an unofficial single-owner host for stock T3 Code **0.1.18** on a dedica
    }
    ```
 
-4. Run `sudo deploy/runtime/install.sh bootstrap`. Bootstrap starts the loopback T3 service, reads its live descriptor, and verifies that the service owns the only port 3773 listener. It pins the observed UUID once at `/etc/t3-boat/environment-id` (`root:root`, mode `0600`). It restarts T3 before the first relay, verifies the same UUID and version, and starts the runtime. Systemd enables both units after the runtime binds and reports ready. Repeating bootstrap reuses the pin. A healthy running pair is checked without a restart. Keep the pin with the corresponding data when restoring the same environment.
+4. Run `sudo deploy/runtime/install.sh bootstrap`. Bootstrap starts the loopback T3 service, reads its live descriptor, and verifies that the service owns the only port 3773 listener. It pins the observed UUID once at `/etc/t3-boat/environment-id` (`root:root`, mode `0600`). On first pinning it restarts T3 and verifies the same UUID and version. Systemd runs the workspace check before starting the runtime. Bootstrap enables the app and relay only after the runtime binds and reports ready. Repeating bootstrap reuses the pin and leaves running stock alone. Keep the pin with the corresponding data when restoring the same environment.
 
 5. Publish only port 8787 through Boat's private localhost hosting, and give the Worker its Boat origin and `_port_auth` value. The Worker should verify `GET /_t3/ready` before admitting traffic. Use the private Boat host settings for port 8787 and keep port 3773 unhosted. [Boat port hosting](https://docs.boat.dev/hosting/host-cli#boat-host-sandbox-id-port)
 
@@ -43,6 +43,14 @@ sudo -u t3-app env HOME=/srv/t3-boat/data T3CODE_HOME=/srv/t3-boat/data/.t3 \
   /opt/t3-boat/t3-0.1.18/t3 auth pairing create \
   --base-url https://t3.example.test --ttl 5m
 ```
+
+## Startup and recovery
+
+Every systemd relay start requires a fresh `t3-boat-check.service` run. As `t3-app` with the app's home, working directory and policy, it runs `t3 thread list --project /srv/t3-boat/data/projects --json`. It matches stock's local discovery record and sole `127.0.0.1:3773` listener to the app's main PID before and after the read. The CLI needs write access under `.t3` even for this read. The check creates no project, thread or pairing and invokes no provider.
+
+Stock 0.1.18 has no project-list command. The check accepts a JSON array on success or the exact exit-1 project lookup miss for that path after a server read. This lets a new workspace start without a seed project. Other CLI failures block startup. The check discards CLI output, retries for 45 seconds with six-second command limits and has a 60-second systemd start timeout. The runtime still verifies the pinned descriptor before binding. Direct binary launches and subsequent `/_t3/ready` requests only check the descriptor.
+
+If startup fails, keep traffic closed. Inspect `sudo systemctl show -p ActiveState,Result,MainPID t3-boat-{app,check,runtime}.service` and `sudo journalctl -u t3-boat-check.service -b`. Check the installed files, service ownership and loopback listener. Retry bootstrap after correcting the cause. Never delete locks or replace the pin to force startup. If a normal manual restart is necessary, first confirm no active or pending work, close sessions and ensure quiescence. Stop the relay, restart the app with systemd, then rerun bootstrap. If quiescence is uncertain, leave stock running.
 
 ## Worker and runtime interface
 
@@ -74,4 +82,6 @@ Run the installer regression as root inside a fresh, disposable Linux x86-64 sys
 deploy/runtime/test-install.sh --disposable /path/to/t3-boat-runtime /path/to/t3-0.1.18-linux-x64.tar.gz
 ```
 
-The test uses the real install paths and synthetic configuration. It checks private file and directory modes, systemd credentials, loopback listeners, pinned readiness, reruns, and recovery after a rejected pin. To exercise a PAM-supplied permissive umask, the disposable fixture's `/etc/pam.d/runuser` can include `session optional pam_umask.so umask=0022 nousergroups`.
+The test uses the real install paths and synthetic configuration. It denies IPv4 only to the check, verifies that a valid descriptor cannot start the relay, then restores access and retries with the same app PID. It also checks private modes, systemd credentials, loopback listeners, pinned readiness, reruns and pin rejection. A disposable project exercises real empty thread lists across graceful, interrupted and repeated starts. To exercise a PAM-supplied permissive umask, the disposable fixture's `/etc/pam.d/runuser` can include `session optional pam_umask.so umask=0022 nousergroups`.
+
+On loopback-only Ubuntu 24.04 with the pinned archive, the fresh lookup returned the exact project miss. With the synthetic project, each stopped-server list failed and each restart returned `[]`. Blocking the CLI kept port 8787 closed despite a matching descriptor. In separate delay checks, pausing the disposable app for seven seconds at startup or nine seconds with its listener bound kept the relay closed until the same app resumed and readiness returned 200.

@@ -1,0 +1,31 @@
+[Unit]
+Description=Check stock T3 workspace before starting the Boat runtime
+Requires=t3-boat-app.service
+After=t3-boat-app.service
+
+[Service]
+# No RemainAfterExit. Every relay start needs a fresh read.
+Type=oneshot
+User=t3-app
+Group=t3-app
+WorkingDirectory=/srv/t3-boat/data/projects
+Environment=HOME=/srv/t3-boat/data
+Environment=T3CODE_HOME=/srv/t3-boat/data/.t3
+Environment=T3CODE_LAN=false
+ExecStart=/usr/bin/python3 -I /opt/t3-boat/check.py
+TimeoutStartSec=60s
+TimeoutStopSec=5s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/t3-boat/data/.t3
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost

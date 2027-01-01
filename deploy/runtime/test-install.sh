@@ -13,6 +13,7 @@ links=(/sys/class/net/*)
 [[ ${links[*]} == /sys/class/net/lo ]] || fail "requires a fixture with only loopback"
 
 app=t3-boat-app.service
+check=t3-boat-check.service
 relay=t3-boat-runtime.service
 relay_user=t3-boat-runtime
 root=/opt/t3-boat
@@ -24,7 +25,7 @@ installer=$(dirname -- "$(realpath -- "$0")")/install.sh
 binary=$2 archive=$3
 
 for path in "$root" "${data%/*}" "${config%/*}" /etc/t3code/policy.json \
-    "/etc/systemd/system/$app" "/etc/systemd/system/$relay"; do
+    "/etc/systemd/system/$app" "/etc/systemd/system/$check" "/etc/systemd/system/$relay"; do
     [[ ! -e $path && ! -L $path ]] || fail "fixture is not fresh at $path"
 done
 for user in t3-app "$relay_user"; do
@@ -59,12 +60,20 @@ ready() {
     curl --noproxy '*' --max-time 5 -fsS -H "X-T3-Boat-Runtime: $token" http://127.0.0.1:8787/_t3/ready
 }
 
+stock() (
+    cd "$data/projects"
+    runuser -u t3-app -- env HOME="$data" T3CODE_HOME="$data/.t3" T3CODE_LAN=false \
+        timeout 10 "$root/t3-0.1.18/t3" "$@" 2>/dev/null
+)
+
 touch "$scratch/bad.tar.gz"
 expect_failure 'SHA-256 mismatch' "$installer" install "$binary" "$scratch/bad.tar.gz"
 [[ ! -e $root/t3-0.1.18 ]]
 "$installer" install "$binary" "$archive"
 [[ -z $(ss -Hltn '( sport = :3773 or sport = :8787 )') ]]
-[[ $("$root/t3-0.1.18/t3" --version) == 't3 v0.1.18' ]]
+[[ $(stock --version) == 't3 v0.1.18' ]]
+[[ $(stat -c '%u:%g:%a' "$root/check.py") == 0:0:644 ]]
+[[ $(systemctl show -p User --value "$check") == t3-app ]]
 for path in "$data" "$data/.t3" "$data/projects"; do
     [[ $(stat -c '%U:%G:%a' -- "$path") == t3-app:t3-app:700 ]]
 done
@@ -80,7 +89,25 @@ expect_failure 'invalid publicOrigin' "$installer" bootstrap
 [[ ! -e $pin && -z $(ss -Hltn '( sport = :3773 or sport = :8787 )') ]]
 printf '{"publicOrigin":"https://t3.example.test","boatOrigin":"https://test-8787.on.boat.dev","runtimeToken":"%s"}\n' "$token" > "$config"
 runuser -u "$relay_user" -- test ! -r "$config"
+
+# Only the check's CLI loses IPv4. The real app and its descriptor stay up.
+override=/run/systemd/system/$check.d
+mkdir -p "$override"
+printf '[Service]\nRestrictAddressFamilies=\nRestrictAddressFamilies=AF_UNIX AF_NETLINK\n' > "$override/offline.conf"
+systemctl daemon-reload
+expect_failure 'failed' "$installer" bootstrap
+[[ $(systemctl show -p Result --value "$check") == exit-code ]]
+[[ $(systemctl show -p ExecMainStatus --value "$check") == 1 ]]
+[[ $(systemctl show -p ExecMainStartTimestampMonotonic --value "$relay") == 0 ]]
+[[ -z $(ss -Hltn 'sport = :8787') ]]
+blocked_pid=$(main_pid "$app")
+listener 3773 "$blocked_pid"
+[[ $(runuser -u "$relay_user" -- "$root/t3-boat-runtime" discover - < "$config") == "$(< "$pin")" ]]
+rm "$override/offline.conf"
+systemctl daemon-reload
 "$installer" bootstrap
+[[ $(main_pid "$app") == "$blocked_pid" ]]
+printf 'Valid descriptor with a failed CLI read blocked relay startup. Retry preserved running stock.\n'
 
 app_pid=$(main_pid "$app")
 relay_pid=$(main_pid "$relay")
@@ -118,3 +145,21 @@ printf '%s\n' "$pinned" > "$pin"
 systemctl stop "$app" "$relay"
 [[ -z $(ss -Hltn '( sport = :3773 or sport = :8787 )') ]]
 printf 'Pin mismatch refused by bootstrap and by systemd startup. Restoring the pin recovered readiness.\n'
+
+# Disposable state only. Exercise a successful list as well as the empty-base lookup.
+systemctl start "$relay"
+stock project add "$data/projects" >/dev/null
+list=(thread list --project "$data/projects" --json)
+[[ $(stock "${list[@]}") == '[]' ]]
+for stop in graceful interrupted repeated; do
+    systemctl stop "$relay"
+    if [[ $stop == interrupted ]]; then
+        systemctl kill --kill-whom=main --signal=KILL "$app"
+    fi
+    systemctl stop "$app"
+    if stock "${list[@]}" >/dev/null; then fail 'list succeeded with no app'; fi
+    systemctl start "$relay"
+    [[ $(ready) == "$expected" && $(stock "${list[@]}") == '[]' ]]
+    printf 'Existing project, %s start: offline list failed, then pinned readiness and empty list passed.\n' "$stop"
+done
+systemctl stop "$relay" "$app"

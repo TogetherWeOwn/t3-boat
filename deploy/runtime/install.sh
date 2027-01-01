@@ -4,6 +4,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 
 readonly APP_UNIT=t3-boat-app.service RUNTIME_UNIT=t3-boat-runtime.service
+readonly CHECK_UNIT=t3-boat-check.service
 readonly ROOT=/opt/t3-boat PRIVATE=/etc/t3-boat DATA=/srv/t3-boat/data
 readonly APP_USER=t3-app RUNTIME_USER=t3-boat-runtime
 readonly RUNTIME=$ROOT/t3-boat-runtime STOCK=$ROOT/t3-0.1.18
@@ -103,7 +104,9 @@ install_release() {
 
     directory /etc/t3code 755 root root
     install_once "$SOURCE/t3-policy.json" /etc/t3code/policy.json 644
+    install_once "$SOURCE/check.py" "$ROOT/check.py" 644
     install_once "$SOURCE/$APP_UNIT" "/etc/systemd/system/$APP_UNIT" 644
+    install_once "$SOURCE/$CHECK_UNIT" "/etc/systemd/system/$CHECK_UNIT" 644
     install_once "$SOURCE/$RUNTIME_UNIT" "/etc/systemd/system/$RUNTIME_UNIT" 644
     systemctl daemon-reload
     printf 'Installed units and binaries. Set up %s, then run bootstrap.\n' "$CONFIG"
@@ -126,7 +129,7 @@ check_listener() {
 }
 
 bootstrap() {
-    local id state
+    local id state first_pin=false
     protected_file "$RUNTIME" 755
     protected_file "$CONFIG" 600
     with_config validate
@@ -145,6 +148,7 @@ bootstrap() {
         stage=$(mktemp -d -- "$PRIVATE/.bootstrap.XXXXXXXX")
         printf '%s\n' "$id" > "$stage/environment-id"
         install_once "$stage/environment-id" "$PIN" 600
+        first_pin=true
     fi
 
     state=$(systemctl show --property=ActiveState --value "$RUNTIME_UNIT")
@@ -154,10 +158,12 @@ bootstrap() {
             state=$(systemctl show --property=UnitFileState --value "$RUNTIME_UNIT")
             case "$state" in
                 disabled)
-                    # The explicit first bootstrap authorizes restarting stock before relay.
-                    systemctl restart "$APP_UNIT"
-                    [[ $(with_config discover) == "$id" ]] || fail "stock T3 environment ID differs from the pin"
-                    check_listener
+                    # A retry after a failed relay start must leave running stock alone.
+                    if [[ $first_pin == true ]]; then
+                        systemctl restart "$APP_UNIT"
+                        [[ $(with_config discover) == "$id" ]] || fail "stock T3 environment ID differs from the pin"
+                        check_listener
+                    fi
                     ;;
                 enabled) ;;
                 *) fail "unexpected runtime unit file state: $state" ;;
