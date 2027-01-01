@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import runpy
 import socket
 import stat
 import subprocess
@@ -307,6 +308,19 @@ if Path("fail-" + args[3]).exists():
         private(self.root / "info", self.info)
         private(self.root / "limits", self.limits)
         return self.op("trial-bundle", "--holds", holds or self.holds, port=self.endpoint, ok=ok)
+
+    def test_timestamp_fractional_digits(self):
+        parse = runpy.run_path(str(CLI))["timestamp"]
+        base = parse("2027-01-02T03:04:05Z")
+        self.assertGreater(base, 0)
+        self.assertAlmostEqual(parse("2027-01-02T03:04:05.1Z"), base + 0.1, places=6)
+        self.assertAlmostEqual(parse("2027-01-02T03:04:05.123Z"), base + 0.123, places=6)
+        self.assertAlmostEqual(parse("2027-01-02T03:04:05.1234Z"), base + 0.1234, places=6)
+        self.assertAlmostEqual(parse("2027-01-02T03:04:05.123456Z"), base + 0.123456, places=6)
+        self.assertAlmostEqual(parse("2027-01-02T03:04:05.123456789Z"), base + 0.123456, places=6)
+        self.assertAlmostEqual(parse("2027-01-02T01:04:05.5-02:00"), base + 0.5, places=6)
+        self.assertEqual(parse("2027-01-02T03:04:05.Z"), -1)
+        self.assertEqual(parse("not-a-timestamp"), -1)
 
     def test_documented_boat_info(self):
         # Exercise the actual Bash chain and jq filter, with no Boat or setup writes.

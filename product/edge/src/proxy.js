@@ -154,14 +154,20 @@ export async function proxy(request, url, conf, expires, sessionExpires, activit
   if (trial && remaining <= 0) throw new Error("Trial access expired");
   const controller = trial ? new AbortController() : null;
   const timer = trial ? setTimeout(() => controller.abort(), remaining) : null;
-  const response = await fetch(target, {
-    method: request.method,
-    headers: outbound,
-    body: request.body,
-    redirect: "manual",
-    cache: "no-store",
-    signal: controller?.signal,
-  });
+  let response;
+  try {
+    response = await fetch(target, {
+      method: request.method,
+      headers: outbound,
+      body: request.body,
+      redirect: "manual",
+      cache: "no-store",
+      signal: controller?.signal,
+    });
+  } catch (error) {
+    if (trial) clearTimeout(timer);
+    throw error;
+  }
   try {
     if (trial && Date.now() >= cutoff) throw new Error("Trial access expired");
     const headers = responseHeaders(response, target, conf);
@@ -182,9 +188,12 @@ export async function proxy(request, url, conf, expires, sessionExpires, activit
         .finally(() => clearTimeout(timer))
         .catch(() => {}); // The client may already have disconnected.
       body = readable;
+    } else if (trial) {
+      clearTimeout(timer);
     }
     return new Response(body, { status: response.status, statusText: response.statusText, headers });
   } catch (error) {
+    if (trial) clearTimeout(timer);
     void response.body?.cancel().catch(() => {});
     if (response.webSocket) {
       try {

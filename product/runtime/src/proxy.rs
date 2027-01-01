@@ -43,7 +43,21 @@ struct Ready {
 impl Runtime {
     pub(crate) async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
         loop {
-            let (socket, _) = listener.accept().await?;
+            let (socket, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    if !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                    ) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    continue;
+                }
+            };
             let runtime = self.clone();
             tokio::spawn(async move {
                 let service = service_fn(move |request| {
