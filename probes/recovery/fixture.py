@@ -110,7 +110,8 @@ def seed(root, git, env, cli, call, environment):
     sync_directory(root.parent)
     digest = fingerprint(root, git, env)
 
-    added = cli("project", "add", project, "--title", "Boat acceptance").stdout
+    # Managed policy otherwise logs an INFO line before the registration result.
+    added = cli("project", "add", project, "--title", "Boat acceptance", "--log-level", "error").stdout
     match = re.match(rb"Added project ([0-9a-f-]{36}) \(Boat acceptance\) at ", added)
     stock.require(match is not None, "stock project registration failed")
     project_id, thread = match[1].decode(), str(uuid4())
@@ -187,6 +188,12 @@ def main():
     def cli(*command, **kwargs):
         return trial.t3_cli(args.t3, projects, env, *command, **kwargs)
 
+    node_check = stock.command(
+        [node, "-e", "if (parseInt(process.versions.node, 10) < 22 || "
+                     "typeof WebSocket !== 'function') process.exit(1)"],
+        cwd=projects, env=env, label="Node WebSocket check", check=False,
+    )
+    stock.require(node_check.returncode == 0, "the app user needs Node 22+ with WebSocket")
     stock.verify_version(cli("--version").stdout)
     # Check receipt storage before mutation. Publish without replacement only after revocation.
     output = tempfile.NamedTemporaryFile(dir=path.parent) if creating else nullcontext()

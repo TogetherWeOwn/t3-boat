@@ -2,9 +2,14 @@
 
 Use only on a **fresh, disposable Linux test host** with an empty
 `/srv/t3-boat/data/projects`. Leave stock T3 0.1.18 running as `t3-app` on
-`127.0.0.1:3773`. Run from a trusted checkout readable by that user with
-Python 3.10+, Node 22+ (`node`) and Git supporting `worktree add --orphan`
-on its PATH. Keep the receipt private and outside the data root.
+`127.0.0.1:3773` with the shipped managed policy in place. The fixture uses
+`project add --log-level error` so policy notices stay out of the parsed result.
+
+Run from the root of a trusted checkout accessible to `t3-app`. That user must
+be able to run Python 3.10+, Git supporting `worktree add --orphan` and Node
+22+ (`node` with built-in `WebSocket`) on the PATH used by `sudo`. Both modes
+check Node before opening a session or writing fixture data. Keep the receipt
+private and outside the data root.
 
 ```bash
 receipt="$(sudo -u t3-app mktemp -d /var/tmp/boat-trial.XXXXXXXX)/receipt.json"
@@ -31,7 +36,8 @@ attachment bytes. Both modes revoke their local session on exit (two-minute
 expiry). For isolated testing only, add `--port NUMBER` for another loopback
 stock port.
 
-Expect `PASS` and exit 0. Seed refuses occupied paths and publishes the receipt
-only after successful readback and session revocation. A failed seed can leave
-partial data. Discard that test installation before reseeding. This fixture
-does not perform a backup, restore or browser sign-in.
+Expect `PASS` and exit 0. Seed publishes the receipt only after successful
+readback and session revocation. Repeating seed exits 1 with
+`FAIL receipt or projects directory occupied`, even with a new receipt path.
+If a failed seed left partial data, discard that test installation before
+reseeding. This fixture does not perform a backup, restore or browser sign-in.
