@@ -17,6 +17,7 @@ control and under a single operator's control.
 | `boat-key FILE`, `port-import FILE` | Import the raw scoped Boat API key and the official private localhost 8787 JSON receipt. |
 | `dry-run` | Checks local setup progress without contacting a remote service. |
 | `bundle` | Produces the private Wrangler config, ES modules and JSON bulk secrets. Use the same reviewed checkout to reproduce an existing bundle. |
+| `trial-bundle --holds FILE` | Opt into the [fixed-deadline bookmark trial](TRIAL.md) on an already running disposable machine. Follow that path before issuing any Boat API key. |
 | `boat-check running\|start\|archived\|activate --holds FILE` | Read-only checks of the pinned personal sandbox, exact labels, local hold list, stable state and applicable included capacity. |
 | `ready` | Checks the private runtime's authenticated readiness, pinned environment and stock version. |
 | `status`, `pause`, `unpause --holds FILE` | Use the Worker operator routes. A state change is requested once and a lost reply gets one readback. Status performs no Boat call. |
@@ -35,7 +36,7 @@ key inventory. Never substitute a broad key. The pinned private port URL may
 include a decimal `&_generation=1` suffix. Only `_token` supplies the
 `_port_auth` cookie. Reimporting the same credential is safe.
 
-Production uses a custom domain. For a disposable workers.dev trial, use an
+Production uses a custom domain. For a disposable workers.dev test, use an
 existing owner-approved Workers Paid account with an explicit budget or an
 eligible existing Free account. Verify the account ID, existing subdomain and
 unused Worker name together in Cloudflare. Leave shared settings unchanged.
@@ -48,7 +49,8 @@ product/operator/t3-boat-op --state "$HOME/.local/state/t3-boat/t3-check-01" ini
   --machine bx_23456789 --subdomain synthetic --size small
 ```
 
-Only the exact Worker and account label match. Follow the operations guide
+Only the exact Worker and account label match. For automatic operation with
+a scoped Boat key, follow the operations guide
 for readiness, deployment and cleanup of trial keys, Worker and Boat resources
 even after a failed test.
 

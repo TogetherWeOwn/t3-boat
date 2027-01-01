@@ -500,8 +500,11 @@ def trial_bundle(root, state, holds):
     require(info.keys() - {"ok", "type"} == {"sandbox"}, "unexpected Boat CLI info wrapper")
     sandbox = info["sandbox"]
     stop = check_machine(identity, sandbox)
-    require(isinstance(sandbox.get("subdomain"), str) and sandbox.get("snapshots", True) is True
-            and sandbox.get("error") is None and (not stop or stop["status"] != "failed"),
+    require(isinstance(sandbox.get("subdomain"), str) and sandbox.get("snapshots") is True
+            and sandbox.get("health") == "ok"
+            and all(sandbox.get(field) is None for field in
+                    ("error", "healthReason", "healthCode", "degradedSince", "stoppedAt"))
+            and (not stop or stop["status"] != "failed"),
             "trial machine health unconfirmed")
     expires = running_until(sandbox)
     now = dt.datetime.now(dt.timezone.utc).timestamp()

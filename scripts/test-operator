@@ -29,14 +29,22 @@ SECRET = "boat_synthetic_fixture_only"
 PORT_TOKEN = "private-fixture-port"
 NOISE = "synthetic-private-upstream-diagnostic"
 
-# Map only the socket destination and protocol inside the test subprocess.
+# Map the socket destination and protocol and optionally freeze the trial clock.
 # Production URL construction, urllib, refusal of redirects and response parsing run unchanged.
 LOOPBACK = """
+import datetime
+import os
 import runpy
 import sys
 import urllib.parse
 import urllib.request
 from urllib.request import Request
+if "TEST_TRIAL_NOW" in os.environ:
+    class Frozen(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat(os.environ["TEST_TRIAL_NOW"]).astimezone(tz)
+    datetime.datetime = Frozen
 port, script, *args = sys.argv[1:]
 def local(url, *args, **kwargs):
     parsed = urllib.parse.urlsplit(url)
@@ -233,8 +241,8 @@ class OperatorTest(unittest.TestCase):
         self.op("port-import", self.port)
         self.journal = self.state / "installation.json"
         provider = Provider(json.loads(self.journal.read_text())["keys"])
-        provider.machine.update(state="idle", archiveAfter=utc(900), snapshots=True,
-                                snapshotAvailable=False, stoppedAt=None)
+        provider.machine.update(state="idle", archiveAfter=utc(900), snapshots=True, snapshotAvailable=False,
+                                health="ok", healthReason=None, degradedSince=None, stoppedAt=None)
         del provider.limits["ok"]
         provider.limits.update(canStart=False, nextStartDollars=1)
         self.info = {"sandbox": provider.machine}
@@ -313,6 +321,9 @@ machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
             self.op("boat-check", "running", "--holds", self.holds, port=port, ok=False)
             machine = ("GET", f"/api/v1/sandboxes/{MACHINE}")
             self.assertEqual(provider.calls, [machine] + [machine, ("GET", "/api/v1/limits")] * 2)
+            # The automatic REST contract does not require the trial CLI's snapshots or health fields.
+            provider.limits["keepGoing"]["mode"] = "fail"
+            self.assertEqual(self.op("boat-check", "running", "--holds", self.holds, port=port)["machine"], "running")
 
     def test_port_import_formats_and_retry(self):
         url = self.port_receipt["url"]
@@ -409,6 +420,7 @@ machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
         runtime = self.state / "runtime.json"
         self.assertEqual(json.loads(runtime.read_text())["publicOrigin"], DISPOSABLE)
         self.assertEqual(len(keys), 6)
+        self.assertNotIn("BOAT_TRIAL_UNTIL", config.read_text())
         lines = config.read_text().splitlines()
         for line in ('name = "t3-fixture"', 'account_id = "' + "a" * 32 + '"',
                      'PUBLIC_ORIGIN = "' + DISPOSABLE + '"', "workers_dev = true", "preview_urls = false"):
@@ -423,6 +435,34 @@ machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
         state["identity"]["PUBLIC_ORIGIN"] = DISPOSABLE.replace("owner-test", "other")
         private(journal, state)
         self.op("dry-run", ok=False)
+
+    def test_trial_requires_positive_machine_evidence(self):
+        provider = self.trial_setup()
+        machine = provider.machine
+        before = {p: p.read_bytes() for p in self.state.iterdir()}
+        bad = [{k: v for k, v in machine.items() if k != field} for field in ("snapshots", "health")]
+        for patch in ({"snapshots": False, "snapshotAvailable": True}, {"snapshots": None},
+                      {"snapshots": 1}, {"snapshots": "true"}, {"snapshots": "unknown"}, {"snapshots": {}},
+                      {"health": "degraded"}, {"health": "unknown"}, {"health": "OK"}, {"health": None},
+                      {"health": True}, {"health": ["ok"]}, {"healthReason": NOISE},
+                      {"healthCode": "tunnel_blocked"}, {"degradedSince": utc(-30)},
+                      {"error": NOISE}, {"stop": {"status": "failed"}}, {"stoppedAt": utc(-60)}):
+            bad.append({**machine, **patch})
+        with serve(provider) as self.endpoint:
+            for sandbox in bad:
+                self.info = {"sandbox": sandbox}
+                diagnostic = self.issue(ok=False)
+                self.assertFalse(any(value in diagnostic for value in provider.keys.values()))
+                self.assertEqual(set(self.state.iterdir()), set(before))
+                self.assertTrue(all(path.read_bytes() == data for path, data in before.items()))
+            info = ["--org", "personal", "--no-update", "info", MACHINE, "--json"]
+            self.assertEqual([json.loads(line) for line in self.cli_calls.read_text().splitlines()],
+                             [info] * len(bad))
+            self.assertEqual(provider.calls, [])
+            self.info = {"sandbox": machine}
+            self.assertEqual(self.issue(), {"ok": True})
+            self.assertEqual(provider.calls, [("GET", "/_t3/ready")])
+            self.assertEqual(json.loads((self.state / "secrets.json").read_text()), provider.keys)
 
     def test_trial_bundle_and_retry(self):
         provider = self.trial_setup()
@@ -454,7 +494,10 @@ machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
             prefix = ["--org", "personal", "--no-update"]
             self.assertEqual([json.loads(line) for line in self.cli_calls.read_text().splitlines()],
                              [prefix + ["info", MACHINE, "--json"], prefix + ["limits", "--all", "--json"]] * 2)
-            provider.machine["archiveAfter"] = utc(120)
+            provider.machine["health"] = "degraded"
+            self.issue(ok=False)
+            self.assertEqual(provider.calls, [("GET", "/_t3/ready")] * 2)
+            provider.machine.update(health="ok", archiveAfter=utc(120))
             self.issue(ok=False)
             self.assertTrue(all(p.read_bytes() == data for p, data in before.items()))
 
@@ -499,15 +542,23 @@ machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
                 self.issue(ok=False)
             self.assertEqual(provider.calls, [])
             self.limits = provider.limits
-            start = dt.datetime.now(dt.timezone.utc)
+            start = dt.datetime.now(dt.timezone.utc).replace(microsecond=123999)
+            self.cli_env["TEST_TRIAL_NOW"] = start.isoformat()
             self.issue()
-            end = dt.datetime.now(dt.timezone.utc)
             config = (self.state / "edge/wrangler.toml").read_text()
             line, = [line for line in config.splitlines() if line.startswith("BOAT_TRIAL_UNTIL")]
             value = json.loads(line.split(" = ")[1])
             self.assertRegex(value, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
             until = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-            self.assertTrue(start + dt.timedelta(seconds=1799.999) <= until <= end + dt.timedelta(minutes=30))
+            self.assertEqual(until, (start + dt.timedelta(minutes=30)).replace(microsecond=123000))
+            self.cli_env["TEST_TRIAL_NOW"] = (until - dt.timedelta(milliseconds=1)).isoformat()
+            self.issue()
+            self.assertEqual(json.loads(self.journal.read_text())["trialUntil"], value)
+            calls = self.cli_calls.read_bytes()
+            self.cli_env["TEST_TRIAL_NOW"] = until.isoformat()
+            self.issue(ok=False)
+            self.assertEqual(self.cli_calls.read_bytes(), calls)
+            self.assertEqual(provider.calls, [("GET", "/_t3/ready")] * 2)
 
     def test_trial_vetoes_before_issuance(self):
         provider = self.trial_setup()
@@ -880,7 +931,13 @@ print(json.dumps({**receipt, 'bytes': len(raw), 'sha256': a.sha256}))
         provider = self.trial_setup()
         with serve(provider) as self.endpoint:
             self.issue()
-        self.wrangler_dry_run(provider.keys)
+        output = self.wrangler_dry_run(provider.keys)
+        until = json.loads(self.journal.read_text())["trialUntil"]
+        self.assertIn(f'env.BOAT_TRIAL_UNTIL ("{until}")', output)
+        self.assertNotIn("BOAT_API_KEY", output)
+        self.assertEqual(output.count('("(hidden)")'), 5)
+        for name in provider.keys:
+            self.assertIn(f'env.{name} ("(hidden)")', output)
 
     def wrangler_dry_run(self, keys):
         out = self.state / "out"
@@ -899,6 +956,7 @@ print(json.dumps({**receipt, 'bytes': len(raw), 'sha256': a.sha256}))
             for path in out.rglob("*"):
                 if path.is_file():
                     self.assertNotIn(secret.encode(), path.read_bytes())
+        return result.stdout
 
 
 if __name__ == "__main__":

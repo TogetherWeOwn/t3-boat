@@ -1,54 +1,98 @@
 # Disposable bookmark without a Boat API key
 
-Use synthetic data, an **already running**, isolated personal machine with
-snapshots enabled, and an unused Worker on an existing approved workers.dev
-subdomain. Use a reviewed Worker that enforces `BOAT_TRIAL_UNTIL`. A bundle
-doesn't deploy anything or test the browser.
-
-Start with the [disposable init example](README.md) in a fresh private
-directory outside Git. Omit `--expect-environment` and never import a Boat
-key. The runtime must already use this installation's `runtime.json` before
-pinning. With the same absolute state path and caller-owned 0600 files, run
+`trial-bundle` writes a private local bundle. It never changes power, lease
+or paid settings, or deploys a Worker. Rehearse from the checkout root with
+trusted Wrangler 4.177.0 on PATH. This uses synthetic fixtures and no accounts.
 
 ```bash
-op() { product/operator/t3-boat-op --state "$state" "$@"; }
-op pin /absolute/environment-id &&
-op port-import /absolute/private-localhost-8787.json &&
-op trial-bundle --holds /absolute/holds
+wrangler_path=$(type -P wrangler) &&
+T3_OPERATOR_WRANGLER="$wrangler_path" scripts/test-operator OperatorTest.test_wrangler_dry_run
 ```
 
-Use the [normal UUID, private port receipt and hold list](../../docs/operations.md)
-formats. Keep the holds file current, one ID per line with optional `#`
-comments. Each issue checks holds and runs only these Boat commands through
-the trusted owner CLI on `PATH`
+## Fresh installation
 
-```text
-boat --org personal --no-update info ID --json
+1. Use synthetic data and an **already running** isolated personal machine.
+   Follow the [disposable account and origin setup](../../docs/operations.md#optional-disposable-trial-on-workersdev)
+   and step 1 in one Bash shell. Keep its variables and helpers. Use a fresh
+   Worker name, private state and `--disposable-workers-dev`. Skip `boat new`
+   and `--expect-environment`. Run the info/jq chain through `op init` and
+   `op dry-run`. **Stop before key creation.** Never run `op boat-key`.
+2. Use [step 2](../../docs/operations.md#2-install-bootstrap-and-publish-the-private-port)
+   for transfer, install and bootstrap with this state's `runtime.json`.
+   In place of each key-dependent `op boat-check`, check the current 0600
+   `$holds` list and review both owner CLI reads below privately.
+   Stop on a hold, uncertainty or insufficient lease. Leave 3773 unhosted.
+   Replace step 2's final operator block with the commands below.
+
+```bash
+boat --org personal --no-update info "$machine" --json
 boat --org personal --no-update limits --all --json
 ```
 
-Both must exit zero with one JSON object. Info wraps `sandbox`. Limits are
-top-level. Optional `ok` must be true and optional `type` must match
-`sandbox.info` or `limits.info` respectively. Errors block issuance.
-The personal owner, exact labels, size and hostname must match. A running
-machine may have no completed snapshot yet. Require `ready`, `idle` or
-`running` with a future `archiveAfter`. Included time and period must cover
-the **whole remaining lease**. Require `keepGoing.enabled=false` and mode
-`fail` or `wallet`. No start, extension or settings change is attempted.
-The authenticated private `GET /_t3/ready` must confirm the UUID and 0.1.18.
+Each issuance runs these two Boat CLI v1.0.211 reads. Both must exit zero
+with one JSON object. Info wraps `sandbox`. Limits are top-level. Optional `ok` must be
+true and optional `type` must match `sandbox.info` or `limits.info`.
+Require the pinned personal owner, labels, size and hostname, `snapshots: true`,
+`health: "ok"`, no contradictory error, degradation or stop evidence, and
+`ready`, `idle` or `running` with future `archiveAfter`. Boolean
+`snapshotAvailable` may be false. Require `keepGoing.enabled=false` with
+mode `fail` or `wallet`. Check `planIncluded.vmHoursRemaining`, its `periodEnd`
+and any `subscriptionRemainingSeconds` cover the **whole remaining lease**.
+Leave settings unchanged.
 
-Success prints `{"ok":true}`. Use `edge/wrangler.toml`, `edge/src/` and
-`secrets.json` under the state directory. The five secrets are `OWNER_KEY`,
-`OPERATOR_KEY`, `SESSION_KEY`, `RUNTIME_TOKEN` and `BOAT_PORT_AUTH`. No
-`BOAT_API_KEY` binding may exist. The plain string `BOAT_TRIAL_UNTIL` is the
-earlier of lease expiry and issuance plus 30 minutes, truncated to UTC
-milliseconds (`YYYY-MM-DDTHH:mm:ss.sssZ`). Retries recheck and reuse that
-first deadline. An expired deadline or shorter lease ending before it fails.
-On failure, expect nonzero exit and a diagnostic on stderr. Do not publish
-leftover files. A failed retry cannot revoke an existing deployment.
+```bash
+"${boat_cli[@]}" scp "$machine:/home/user/t3-stage/environment-id" "$work/environment-id" &&
+chmod 0600 "$work/environment-id" &&
+op pin "$work/environment-id" &&
+( set -C; "${boat_cli[@]}" host "$machine" 8787 --private --localhost --json > "$work/port.json" ) &&
+op port-import "$work/port.json" &&
+op trial-bundle --holds "$holds"
+```
 
-After separate owner-approved publication, open the exact pinned origin,
-sign in with `owner-key` and pair through T3. An issued trial allows only
-`trial-bundle`, `dry-run`, `ready`, `status` and `pause`. Use `op pause`
-to end access early. There is no unpause, rotation or power control.
-Use separate fresh state and a new Worker for production.
+`trial-bundle` checks authenticated private `GET /_t3/ready` for the pinned
+UUID and 0.1.18. Success prints `{"ok":true}`. The string `BOAT_TRIAL_UNTIL`
+is the earlier of lease expiry and issuance plus 30 minutes, truncated to
+UTC milliseconds (`YYYY-MM-DDTHH:mm:ss.sssZ`). Retry just `trial-bundle`
+with the same state and checkout. It rechecks without moving the deadline
+and fails at or after expiry or if the lease ends sooner. On nonzero exit,
+never publish leftover files. Follow step 2 for a lost port receipt.
+
+## Local Wrangler check
+
+Use the same Wrangler in a fresh directory with an empty home and metrics
+disabled. Keep the output private.
+
+```bash
+config="$state/edge/wrangler.toml"
+check=$(mktemp -d "$work/check.XXXXXXXX") &&
+( cd "$check" && env -i HOME="$check" TMPDIR="$check" PATH="$PATH" CI=1 \
+    WRANGLER_SEND_METRICS=false WRANGLER_LOG_PATH="$check/wrangler.log" \
+    wrangler deploy --dry-run --config "$config" --secrets-file "$state/secrets.json" \
+    --outdir "$check/out" )
+```
+
+Expect `out/worker.js`, `INSTALLATION`, the pinned deadline and five hidden secrets
+(`OWNER_KEY`, `OPERATOR_KEY`, `SESSION_KEY`, `RUNTIME_TOKEN`, `BOAT_PORT_AUTH`).
+No `BOAT_API_KEY` binding may exist. This checks packaging only.
+
+## Separate owner actions
+
+**Deployment example only.** Stop unless the bundled Worker has independently
+been verified to enforce the deadline without a Boat key. Recheck the
+[account, unused name and existing subdomain](../../docs/operations.md#3-deploy-and-open-the-bookmark),
+rerun `op trial-bundle --holds "$holds"` and the dry run, and get explicit
+approval. This example publishes the workers.dev address immediately.
+
+```bash
+wr deploy --config "$config" --secrets-file "$state/secrets.json"
+```
+
+Verify the active version, bindings, sole origin, TLS and `op status` before
+using `$state/owner-key` and step 3's T3 pairing command. Issued trials
+allow only `trial-bundle`, `dry-run`, `ready`, `status` and `pause`.
+
+**Cleanup even after failure.** Expiry or a failed retry cannot remove a
+deployment. Close clients, run `op pause` and confirm `op status` if deployed
+and reachable. Follow step 3's disposable cleanup for the Worker, namespace,
+private port, machine, snapshots and private files. There is no Boat API key
+to revoke. Verify inventories before retrying uncertain actions.
