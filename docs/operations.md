@@ -3,7 +3,7 @@
 This unofficial installation serves one owner's stock T3 Code 0.1.18 through
 one Cloudflare Worker and one dedicated personal Linux x86-64 Boat machine.
 Bookmark the single HTTPS origin. Use a trusted Linux operator machine with
-Python 3.9+, Bash, Git, curl, jq, Rust 1.87+, the official Boat CLI, Node 22+
+Python 3.9+, Bash, Git, curl, jq, Rust 1.87+, the official Boat CLI v1.0.211, Node 22+
 and Wrangler with `deploy --secrets-file`. Use a reviewed checkout. Production
 requires an active Cloudflare zone you control and a custom hostname free of conflicting DNS
 records and Workers routes. Keep operator files outside Git, shell tracing,
@@ -11,15 +11,20 @@ shared terminals and logs. A Boat lease can expire during work. The app has no
 atomic stop-consent interface. [Runtime](../product/runtime/README.md)
 · [Edge](../product/edge/README.md) · [Vault](../product/vault/README.md)
 
-### Optional disposable acceptance on Cloudflare Free
+### Optional disposable trial on workers.dev
 
-Use only a dedicated personal Free test account, a fresh Worker and Boat
-machine, a new private state directory and synthetic data. Keep production
-credentials, repositories, conversations and provider sessions out of the
-test. Check Free quotas and SQLite Durable Object availability first.
-In Workers & Pages, verify the account ID and its existing workers.dev
-subdomain together. If absent, the owner must separately approve and register
-one in the dashboard or stop. The CLI cannot verify ownership or register it.
+Use an existing owner-approved Cloudflare account on Workers Paid with an
+explicit owner-approved trial budget, or an eligible existing Free account.
+Check available quotas and SQLite Durable Object support. On Paid, monitor
+usage and stop before reaching the budget. Use a fresh Worker and personal
+Boat machine, a new private state directory and synthetic data. Keep production
+credentials, repositories, conversations and provider sessions out of the test.
+
+In Workers & Pages, match the account ID and its existing workers.dev
+subdomain to the approved account. Check the Worker inventory for a name
+collision and choose an unused name before setup. Stop if the subdomain
+is missing, ownership is uncertain or registration is requested. Leave the
+account plan, subdomain and shared settings unchanged.
 
 For this test only, replace the four assignments from `origin` through
 `origin_args` in step 1 with the following, using your verified values.
@@ -104,42 +109,52 @@ result stays blocked.
   --label project=t3-boat --label task=personal-t3 --label "t3-incarnation=$worker"
 ```
 
-Set `machine` and `subdomain` from the exact `boat info` result. Run this
-read-only check against the personal owner session before issuing the
-machine-scoped key. Also confirm the local hold lists and the current included
-capacity before key issuance and each subsequent Boat write. Do not copy
-credentials to the VM as environment variables.
+Set `machine` and `subdomain` from the exact `boat info` result. Run the
+following chain in the personal owner session. The CLI must exit successfully
+and return one object containing `sandbox` alone or with `ok: true`. The
+operator still requires explicit `ok: true` from the raw Boat REST API.
+Confirm the local hold lists and the current included capacity before key
+issuance and each subsequent Boat write. Do not copy credentials to the VM
+as environment variables.
 
 ```bash
 machine=bx_23456789
 subdomain=your-exact-boat-subdomain
-"${boat_cli[@]}" info "$machine" --json > "$work/machine.json"
-jq -e --arg id "$machine" --arg sub "$subdomain" --arg size "$size" --arg name "$worker" '
-  .ok == true and
+"${boat_cli[@]}" info "$machine" --json > "$work/machine.json" &&
+jq -e --slurp --arg id "$machine" --arg subdomain "$subdomain" --arg size "$size" --arg name "$worker" '
+  select(length == 1) | .[0] |
+  type == "object" and
+  (keys == ["sandbox"] or (keys == ["ok","sandbox"] and .ok == true)) and
   (.sandbox | has("team") and .team == null and .access == "owner" and
-    .id == $id and .type == $size and .subdomain == $sub and
+    .id == $id and .type == $size and .subdomain == $subdomain and
     .labels == {project:"t3-boat",task:"personal-t3","t3-incarnation":$name})
-' "$work/machine.json" > /dev/null
+' "$work/machine.json" > /dev/null &&
 op init --origin "$origin" --machine "$machine" --subdomain "$subdomain" \
-  --size "$size" --worker "$worker" --account "$account" "${origin_args[@]}"
+  --size "$size" --worker "$worker" --account "$account" "${origin_args[@]}" &&
 op dry-run
 ```
 
-With the current wallet and machine checks confirmed, issue one scoped key.
+Key creation requires a personal Boat owner session with `account.admin`.
+On HTTP 403, stop, verify the personal wallet and active identity, and have
+the owner authenticate with that permission. Check the key inventory before
+retrying with fresh receipt paths. Never give the Worker `account.admin` or
+substitute a broad key.
+
+With the wallet and machine checks confirmed, issue one 30-day scoped key.
 The Worker needs sandbox read, resume, TTL update and account limits read.
 Keep the issue receipt privately and track the key ID, scope and expiry in
 Boat's inventory. Reconcile a lost issue reply by exact key name in that
-inventory. Retire a confirmed inaccessible orphan before reissuing. Never
-substitute a broad account key.
+inventory. Retire a confirmed inaccessible orphan before reissuing.
 
 ```bash
 key_name="$worker-edge-01"
 "${boat_cli[@]}" limits --all --json
+# Confirm the limits and holds before running the issuance block.
 (
-  set -eC
+  set -C
   "${boat_cli[@]}" api-key create "$key_name" --sandbox "$machine" \
     --actions sandbox.read,sandbox.resume,sandbox.update,account.read --ttl 30d --json \
-    > "$work/key-issued.json"
+    > "$work/key-issued.json" &&
   jq -er --arg id "$machine" '
     select(.apiKey.scope |
       .restriction == "limited" and .sandboxes == [$id] and
@@ -147,8 +162,8 @@ key_name="$worker-edge-01"
       (.expiresAt | type) == "string") |
     .secret | strings | select(startswith("boat_"))' \
     "$work/key-issued.json" > "$work/boat-api-key"
-)
-op boat-key "$work/boat-api-key"
+) &&
+op boat-key "$work/boat-api-key" &&
 op boat-check running --holds "$holds"
 ```
 
@@ -222,23 +237,26 @@ exit
 Confirm both listeners are loopback-only and no T3 port is already public.
 On the operator machine, acquire the private localhost hosting receipt for
 8787. Boat documents that the protected URL's `_token` is the same raw value
-API clients send in the `_port_auth` cookie. The CLI extracts it from the pinned
-URL in the private JSON receipt. No browser cookie scraping or token exchange
-is required. Keep port 3773 unhosted. If the registration reply is lost, check
+API clients send in the `_port_auth` cookie. On the exact pinned HTTPS origin,
+`port-import` accepts `?_token=<opaque>` with an optional single
+`&_generation=1` suffix (zero or a positive decimal without leading zeros).
+Only the decoded token becomes the cookie value. Keep the receipt private.
+Importing the same token again is safe, even if the generation changes.
+Keep port 3773 unhosted. If the registration reply is lost, check
 `host list` via SSH for `8787 (gated) (localhost)` and the absence of 3773.
-Obtain the same receipt by reissuing the same confirmed private localhost
-registration, which Boat documents preserves the protected URL. If the
-observed settings differ, resolve them in Boat before proceeding.
+Reissue only the confirmed private localhost registration to a fresh receipt
+path. Boat documents that this preserves the token. If the observed settings
+differ, resolve them in Boat before proceeding.
 [Boat host CLI](https://docs.boat.dev/hosting/host-cli.md) · [Boat cookie contract](https://docs.boat.dev/hosting.md#who-can-open-a-protected-url)
 
 ```bash
-"${boat_cli[@]}" scp "$machine:/home/user/t3-stage/environment-id" "$work/environment-id"
-chmod 0600 "$work/environment-id"
-op pin "$work/environment-id"
-op boat-check running --holds "$holds"
-( set -C; "${boat_cli[@]}" host "$machine" 8787 --private --localhost --json > "$work/port.json" )
-op port-import "$work/port.json"
-op ready
+"${boat_cli[@]}" scp "$machine:/home/user/t3-stage/environment-id" "$work/environment-id" &&
+chmod 0600 "$work/environment-id" &&
+op pin "$work/environment-id" &&
+op boat-check running --holds "$holds" &&
+( set -C; "${boat_cli[@]}" host "$machine" 8787 --private --localhost --json > "$work/port.json" ) &&
+op port-import "$work/port.json" &&
+op ready &&
 op bundle
 ```
 
@@ -254,9 +272,11 @@ production custom domain is attached separately. Verify the generated name,
 account ID and single `PUBLIC_ORIGIN`. Production keeps `workers_dev = false`.
 Disposable acceptance sets `workers_dev = true` and **deploy publishes that
 address immediately**. Both require `preview_urls = false`. Disable edge
-caching for the hostname. Before any owner-approved deploy, require successful
-`op ready` and Wrangler dry run, and recheck the authenticated account and
-its subdomain. Stop on any mismatch or registration prompt.
+caching for the production hostname. Before any owner-approved deploy,
+require successful `op ready` and Wrangler dry run. Match the account ID in
+`wr whoami` to the generated config and, for the trial, verify the existing
+workers.dev subdomain again in that account. Recheck name availability
+before the first deploy. Stop on any collision, mismatch or registration prompt.
 
 ```bash
 config="$state/edge/wrangler.toml"
@@ -313,10 +333,13 @@ single new period. A ready VM alone is insufficient.
 **Disposable cleanup, including failed tests.** Close clients, pause and
 confirm status if reachable. Check holds, machine identity and the issued
 key ID in Boat's inventory. Revoke that test key and verify its removal
-using the retirement commands below. Remove the test Worker and its bindings,
-verify the endpoint no longer serves the app, and revoke any test Cloudflare
-token. With owner approval, remove the private port and disposable machine,
-including snapshots. Confirm provider inventories before discarding receipts.
+using the retirement commands below. Verify the account and deployed Worker
+identity before removing only the trial Worker, bindings and trial Durable
+Object namespace. Confirm their removal in the dashboard and that the URL
+no longer serves the app. Revoke any trial-only Cloudflare token. Leave the
+account subdomain and other Workers intact. With owner approval, remove
+the private port and disposable machine, including snapshots. Confirm
+provider inventories before discarding receipts.
 Clear the test browser profile, pairing links, staged files and private test
 state including all key copies. Resolve uncertain outcomes by readback before
 retrying cleanup.

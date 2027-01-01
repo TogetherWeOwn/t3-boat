@@ -28,10 +28,18 @@ transfer and restore are owner steps. The operator's local hold check cannot
 govern an enabled Worker's own browser-triggered resume or lease renewal.
 Coordinate holds with a confirmed Worker pause.
 
-Production uses a custom domain. For a disposable Free account test only,
-verify the account ID and workers.dev label together in Cloudflare first.
-Use fresh state under an existing private parent. For example, with synthetic
-coordinates and an unused Worker name, run
+With Boat CLI v1.0.211, follow the guide's `boat info` exit and jq checks
+before setup. Creating the 30-day machine-scoped key requires a Boat owner
+session with `account.admin`. On 403, stop and verify the owner session and
+key inventory. Never substitute a broad key. The pinned private port URL may
+include a decimal `&_generation=1` suffix. Only `_token` supplies the
+`_port_auth` cookie. Reimporting the same credential is safe.
+
+Production uses a custom domain. For a disposable workers.dev trial, use an
+existing owner-approved Workers Paid account with an explicit budget or an
+eligible existing Free account. Verify the account ID, existing subdomain and
+unused Worker name together in Cloudflare. Leave shared settings unchanged.
+Use fresh state under an existing private parent. With synthetic coordinates, run
 
 ```bash
 product/operator/t3-boat-op --state "$HOME/.local/state/t3-boat/t3-check-01" init \
@@ -40,9 +48,11 @@ product/operator/t3-boat-op --state "$HOME/.local/state/t3-boat/t3-check-01" ini
   --machine bx_23456789 --subdomain synthetic --size small
 ```
 
-Only the exact Worker and account label match. See the operations guide
-for readiness, deployment and mandatory test key cleanup.
+Only the exact Worker and account label match. Follow the operations guide
+for readiness, deployment and cleanup of trial keys, Worker and Boat resources
+even after a failed test.
 
-Run `scripts/test-operator` for loopback fixtures. Set `T3_OPERATOR_VAULT` to an
+Run `scripts/test-operator` with Bash and jq for the setup checks and loopback
+fixtures. Set `T3_OPERATOR_VAULT` to an
 absolute path to the built Vault and `T3_OPERATOR_WRANGLER` to a trusted
 Wrangler executable to include the real backup drill and deploy dry run.

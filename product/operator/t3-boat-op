@@ -256,20 +256,26 @@ def boat_key(path):
 
 def port_auth(path, identity):
     receipt = decode(read_private(path))
-    require(isinstance(receipt, dict) and receipt.get("sandboxId") == identity["BOAT_MACHINE_ID"]
-            and type(receipt.get("port")) is int and receipt["port"] == 8787
-            and receipt.get("access") == "private" and receipt.get("isProtected") is True
-            and receipt.get("localhost") is True and isinstance(receipt.get("url"), str),
+    require(isinstance(receipt, dict)
+            and receipt.keys() == {"sandboxId", "port", "access", "isProtected", "localhost", "url"}
+            and receipt["sandboxId"] == identity["BOAT_MACHINE_ID"]
+            and type(receipt["port"]) is int and receipt["port"] == 8787
+            and receipt["access"] == "private" and receipt["isProtected"] is True
+            and receipt["localhost"] is True and isinstance(receipt["url"], str),
             "expected the pinned private localhost port receipt")
     prefix = identity["BOAT_ORIGIN"] + "?_token="
     url = receipt["url"]
-    require(url.startswith(prefix) and "&" not in url and "#" not in url,
-            "private port URL differs from the pinned origin")
+    require(url.startswith(prefix), "private port URL differs from the pinned origin")
+    encoded, separator, suffix = url[len(prefix):].partition("&")
+    require(not separator or matches(r"_generation=(?:0|[1-9][0-9]*)", suffix),
+            "invalid private port query")
     try:
-        token = parse.unquote(url[len(prefix):], errors="strict")
+        token = parse.unquote(encoded, errors="strict")
     except UnicodeError:
         raise Invalid("invalid private port token") from None
-    require(matches(PORT_TOKEN, token), "invalid private port token")
+    # Require one canonical encoding and reject hidden delimiters or double escapes.
+    require(matches(PORT_TOKEN, token) and not re.search(r"[&?#%]", token)
+            and parse.quote(token, safe="") == encoded, "invalid private port token")
     return token
 
 

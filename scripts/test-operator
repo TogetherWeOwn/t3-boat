@@ -73,6 +73,7 @@ class Provider:
             "billingMultiplier": 0.5,
             "labels": {"project": "t3-boat", "task": "personal-t3", "t3-incarnation": "t3-fixture"},
         }
+        self.machine_response = {"ok": True, "sandbox": self.machine}
         self.limits = {
             "ok": True, "canStart": True, "activeSandboxes": 0, "maxActiveSandboxes": 2,
             "nextStartDollars": 0, "keepGoing": {"enabled": False, "mode": "fail"},
@@ -113,7 +114,7 @@ def serve(provider):
                 if auth is None or auth.removeprefix("Bearer ") not in provider.boat_keys:
                     return self.respond(401, {"detail": NOISE})
                 if self.path == f"/api/v1/sandboxes/{MACHINE}":
-                    return self.respond(200, {"ok": True, "sandbox": provider.machine})
+                    return self.respond(200, provider.machine_response)
                 if self.path == "/api/v1/limits":
                     return self.respond(200, provider.limits)
             if self.path == "/_t3/ready":
@@ -210,6 +211,107 @@ class OperatorTest(unittest.TestCase):
         self.op("port-import", self.port)
         self.op("bundle")
         return json.loads((self.state / "secrets.json").read_text())
+
+    def test_documented_boat_info(self):
+        # Exercise the actual Bash chain and jq filter, with no Boat or setup writes.
+        guide = (ROOT / "docs/operations.md").read_text()
+        start = guide.index('"${boat_cli[@]}" info "$machine" --json')
+        recipe = guide[start:guide.index("\n```", start)]
+        shell = """
+boat_cli=(fixture)
+status=$1
+fixture() { cat; return "$status"; }
+op() { echo "$1"; }
+machine=bx_23456789 subdomain=synthetic size=small worker=t3-fixture work=$PWD
+""" + recipe
+        sandbox = Provider({"BOAT_API_KEY": SECRET}).machine
+        info = {"sandbox": sandbox}
+
+        def check(data, ok=False, status=0):
+            result = subprocess.run(["bash", "-c", shell, "test", str(status)], cwd=self.root,
+                                    input=data, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+            self.assertEqual(result.stdout, "init\ndry-run\n" if ok else "")
+
+        good = json.dumps(info)
+        check(good, ok=True)
+        check(json.dumps({**info, "ok": True}), ok=True)
+        check(good, status=1)
+        for data in ("", "{", "{}", good + "\n" + good):
+            check(data)
+        for value in (False, None, 1, "true", [], {}):
+            check(json.dumps({**info, "ok": value}))
+        for patch in ({"error": NOISE}, {"ok": True, "error": NOISE}, {"sandbox": None}):
+            check(json.dumps({**info, **patch}))
+        check(json.dumps({"sandbox": {k: v for k, v in sandbox.items() if k != "team"}}))
+        for patch in ({"team": "other"}, {"access": "member"}, {"id": OTHER_ID}, {"type": "default"},
+                      {"subdomain": "other"}, {"labels": {}}, {"labels": {**sandbox["labels"], "extra": "x"}}):
+            check(json.dumps({"sandbox": {**sandbox, **patch}}))
+
+    def test_rest_still_requires_success(self):
+        provider = Provider(self.setup_bundle())
+        with serve(provider) as port:
+            del provider.machine_response["ok"]
+            self.op("boat-check", "start", "--holds", self.holds, port=port, ok=False)
+            provider.machine_response["ok"] = True
+            del provider.limits["ok"]
+            self.op("boat-check", "start", "--holds", self.holds, port=port, ok=False)
+            self.assertEqual(provider.calls, [("GET", f"/api/v1/sandboxes/{MACHINE}")] * 2 +
+                             [("GET", "/api/v1/limits")])
+
+    def test_port_import_formats_and_retry(self):
+        url = self.port_receipt["url"]
+        self.op("init", *self.coordinates)
+        self.op("pin", self.pin)
+        self.op("boat-key", self.key)
+        journal = self.state / "installation.json"
+        self.op("port-import", private(self.port, {**self.port_receipt, "url": url + "&_generation=1"}))
+        pinned = journal.read_bytes()
+        for suffix in ("&_generation=1", "", "&_generation=0", "&_generation=12"):
+            self.op("port-import", private(self.port, {**self.port_receipt, "url": url + suffix}))
+            self.assertEqual(journal.read_bytes(), pinned)
+        self.op("bundle")
+        keys = json.loads((self.state / "secrets.json").read_text())
+        self.assertEqual(keys["BOAT_PORT_AUTH"], PORT_TOKEN)
+        with serve(Provider(keys)) as port:
+            self.op("ready", port=port)
+        self.op("port-import", private(self.port, {**self.port_receipt, "url": url + "changed"}), ok=False)
+        self.assertEqual(journal.read_bytes(), pinned)
+
+    def test_port_import_encoded_token(self):
+        self.op("init", *self.coordinates)
+        url = self.port_receipt["url"] + "%2B%2F%3D"
+        for suffix in ("", "&_generation=1"):
+            self.op("port-import", private(self.port, {**self.port_receipt, "url": url + suffix}))
+        state = json.loads((self.state / "installation.json").read_text())
+        self.assertEqual(state["keys"]["BOAT_PORT_AUTH"], PORT_TOKEN + "+/=")
+
+    def test_port_import_rejections(self):
+        self.op("init", *self.coordinates)
+        journal = self.state / "installation.json"
+        before = journal.read_bytes()
+
+        def reject(**patch):
+            self.op("port-import", private(self.port, {**self.port_receipt, **patch}), ok=False)
+            self.assertEqual(journal.read_bytes(), before)
+
+        for patch in ({"sandboxId": OTHER_ID}, {"port": "8787"}, {"port": 8787.0}, {"port": 3773},
+                      {"access": "public"}, {"isProtected": 1}, {"localhost": False}, {"extra": NOISE}):
+            reject(**patch)
+        duplicate = json.dumps(self.port_receipt)[:-1] + ', "localhost": true}'
+        self.op("port-import", private(self.port, duplicate), ok=False)
+        for origin in (BOAT.replace("https:", "http:"), BOAT.upper(), BOAT + ":443", BOAT + "/",
+                       BOAT.replace("://", "://user@"), BOAT + ".test", BOAT + "@example.test"):
+            reject(url=origin + "?_token=" + PORT_TOKEN + "&_generation=1")
+        for query in ("", "_token=", "_token=&_generation=1", "_generation=1&_token=x", "_token=x+y",
+                      "_token=%", "_token=%GG", "_token=%FF", "_token=%41", "_token=%0a", "_token=%3B"):
+            reject(url=BOAT + "?" + query)
+        for suffix in ("&", "&&_generation=1", "&extra=x", "&_token=x", "#", "#fragment", "?_generation=1",
+                       ";_generation=1", "%26_generation%3D1", "%2526", "%23", "%3F", "\n",
+                       "&_generation=1&_generation=1", "&_generation=1&_token=x", "&_generation=1&x=2"):
+            reject(url=self.port_receipt["url"] + suffix)
+        for value in ("", "01", "00", "+1", "-1", "1.0", "1e2", "１", "%31", "1#", "1 ", "1\n"):
+            reject(url=self.port_receipt["url"] + "&_generation=" + value)
 
     def test_disposable_origin_rejections(self):
         for origin in (DISPOSABLE, "https://workers.dev", "https://owner-test.workers.dev"):
