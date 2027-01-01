@@ -229,6 +229,22 @@ test("login preserves the native pairing target and all denied routes leave Boat
   assert.deepEqual(h.trace, []);
 });
 
+test("incomplete ownership prevents browser wake, relay and lease renewal", async t => {
+  const h = await harness(t);
+  const { cookie } = await h.login();
+  delete h.machine.access;
+  assert.equal((await h.request("/", requestAs(cookie, doc))).status, 503);
+  h.running(120_000);
+  h.machine.access = null;
+  assert.equal((await h.request("/", requestAs(cookie, doc))).status, 503);
+  assert.equal(h.path(sandbox).length, 2);
+  assert.equal(h.path("/api/v1/limits").length, 0);
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 0);
+  assert.equal(h.path(sandbox, "PATCH").length, 0);
+  assert.equal(h.path("/_t3/ready").length, 0);
+  assert.equal(await h.alarm(), null);
+});
+
 test("simultaneous visits coalesce, lost resume survives restart, and readiness gates both HTTP and sockets", async t => {
   const h = await harness(t);
   const { cookie } = await h.login();

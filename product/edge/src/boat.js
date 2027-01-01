@@ -16,7 +16,7 @@ export function inspectMachine(body, conf) {
   const s = body?.sandbox;
   if (body?.ok !== true || !s || s.id !== conf.machineId || s.team !== null ||
       s.teamId != null || s.teamRole != null || s.visibility != null ||
-      (s.access != null && s.access !== "owner") ||
+      s.access !== "owner" ||
       `https://${s.subdomain}-8787.on.boat.dev` !== conf.boatOrigin ||
       typeof s.subdomain !== "string" || s.type !== conf.size ||
       !Number.isFinite(s.billingMultiplier) || s.billingMultiplier <= 0 ||
@@ -28,7 +28,7 @@ export function inspectMachine(body, conf) {
   if (s.stop != null && !["completed", "failed", "superseded"].includes(stop)) return null;
 
   if (s.state === "archived" ||
-      (s.state === "stopped" && s.access === "owner" && stop === "completed" && s.archiveAfter == null)) {
+      (s.state === "stopped" && stop === "completed" && s.archiveAfter == null)) {
     const stoppedAt = timestamp(s.stoppedAt);
     if (s.snapshotAvailable && Number.isFinite(stoppedAt)) return { phase: "off", stoppedAt };
     return null;

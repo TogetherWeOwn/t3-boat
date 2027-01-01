@@ -29,7 +29,12 @@ test("Boat machine readback recognizes only the pinned personal machine and know
   assert.deepEqual(inspect({ ...base, state: "cloning" }), { phase: "starting" });
   const stopped = { ...base, state: "stopped", archiveAfter: null, stop: { status: "completed" } };
   assert.equal(inspect(stopped).phase, "off");
-  assert.equal(inspect({ ...stopped, access: null }), null);
+  for (const machine of [archived, stopped, { ...base, state: "running", archiveAfter: "2026-03-01T00:30:00Z" },
+    { ...base, state: "cloning" }, { ...base, state: "archiving" }]) {
+    for (const access of [null, undefined, "viewer", "", true]) {
+      assert.equal(inspect({ ...machine, access }), null, machine.state);
+    }
+  }
   assert.equal(inspect({ ...stopped, stop: { status: "failed" } }), null);
   assert.equal(inspect({ ...stopped, archiveAfter: base.stoppedAt }), null);
   assert.deepEqual(inspect({ ...base, state: "idle", archiveAfter: "2026-03-01T00:30:00+00:00" }),
