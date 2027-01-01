@@ -12,7 +12,11 @@ function timestamp(value) {
   return Date.parse(value);
 }
 
-export function inspectMachine(body, conf) {
+export function validStop(stoppedAt, now = Date.now()) {
+  return Number.isSafeInteger(stoppedAt) && stoppedAt > 0 && stoppedAt <= now;
+}
+
+export function inspectMachine(body, conf, now = Date.now()) {
   const s = body?.sandbox;
   if (body?.ok !== true || !s || s.id !== conf.machineId || s.team !== null ||
       s.teamId != null || s.teamRole != null || s.visibility != null ||
@@ -30,7 +34,7 @@ export function inspectMachine(body, conf) {
   if (s.state === "archived" ||
       (s.state === "stopped" && stop === "completed" && s.archiveAfter == null)) {
     const stoppedAt = timestamp(s.stoppedAt);
-    if (s.snapshotAvailable && Number.isFinite(stoppedAt)) return { phase: "off", stoppedAt };
+    if (s.snapshotAvailable && validStop(stoppedAt, now)) return { phase: "off", stoppedAt };
     return null;
   }
   if (["provisioning", "provisioned", "init", "cloning"].includes(s.state)) return { phase: "starting" };
@@ -46,9 +50,11 @@ function count(value) {
 }
 
 export function included(limits, now, starting) {
+  const keep = limits?.keepGoing;
   if (limits?.ok !== true || limits.team != null || limits.teamId != null ||
       limits.teamRole != null || (limits.linearSeats != null && limits.linearSeats !== 0) ||
-      limits.nextSeat != null || limits.keepGoing?.enabled !== false ||
+      limits.nextSeat != null || typeof keep !== "object" || Array.isArray(keep) ||
+      keep?.enabled !== false || (keep.mode != null && keep.mode !== "fail") ||
       (limits.subscriptionRemainingSeconds != null &&
        (!count(limits.subscriptionRemainingSeconds) || limits.subscriptionRemainingSeconds < MARGIN_SECONDS)) ||
       !Number.isFinite(limits.planIncluded?.vmHoursRemaining) ||

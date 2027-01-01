@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Miniflare, Response } from "miniflare";
 import { config, newSession } from "../src/protocol.js";
+import { Installation } from "../src/lifecycle.js";
 
 const token = byte => Buffer.alloc(32, byte).toString("base64url");
 const bindings = {
@@ -308,6 +309,127 @@ test("incomplete ownership prevents browser wake, relay and lease renewal", asyn
   assert.equal(await h.alarm(), null);
 });
 
+test("disabled wallet mode blocks both wake paths, even when limits arrive late", async t => {
+  const h = await harness(t);
+  const { cookie } = await h.login();
+  const held = h.delayLimits = Promise.withResolvers();
+  t.after(() => held.resolve());
+  const visit = h.request("/", requestAs(cookie, doc));
+  await until(() => h.path("/api/v1/limits").length === 1, "visit requested limits");
+  h.limits.keepGoing.mode = "wallet";
+  held.resolve();
+  assert.equal((await visit).status, 503);
+  assert.equal((await (await h.operator("status")).json()).phase, "limits");
+  assert.equal((await h.writeWake(0, iso(500))).status, 200);
+  await until(async () => (await h.wake()).phase === "limits", "scheduled wake refused wallet mode");
+  assert.equal((await h.wake()).state, "done");
+  assert.equal(h.path("/api/v1/limits").length, 2);
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 0);
+  assert.equal((await (await h.operator("status")).json()).resume, null);
+});
+
+test("invalid stops skip capacity and intent, then a completed stop with fail mode can resume", async t => {
+  const h = await harness(t);
+  const { cookie } = await h.login();
+  const visit = () => h.request("/", requestAs(cookie, doc));
+  for (const stoppedAt of [new Date(-1).toISOString(), new Date(0).toISOString(), iso(60_000)]) {
+    h.machine.stoppedAt = stoppedAt;
+    assert.equal((await visit()).status, 503);
+    assert.equal((await (await h.operator("status")).json()).phase, "unavailable");
+  }
+  Object.assign(h.machine, { state: "stopped", stop: { status: "completed" }, stoppedAt: new Date(0).toISOString() });
+  assert.equal((await h.writeWake(0, iso(500))).status, 200);
+  await until(async () => (await h.wake()).phase === "unavailable", "alarm rejected the epoch");
+  assert.equal(h.path("/api/v1/limits").length, 0);
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 0);
+  assert.equal((await (await h.operator("status")).json()).resume, null);
+  h.machine.stoppedAt = iso(-1000);
+  h.limits.keepGoing.mode = "fail";
+  h.resume = () => { h.running(); return { status: 202 }; };
+  assert.equal((await visit()).status, 200);
+  assert.equal(h.path(sandbox + "/resume", "POST").length, 1);
+});
+
+// Exercise persisted observations and clock changes that cannot be produced by normal provider reads.
+function localInstallation() {
+  let state;
+  const storage = {
+    sql: { exec(query, value) {
+      if (query.startsWith("INSERT")) state = value;
+      return state && query.startsWith("SELECT state") ? [{ state }] : [];
+    } },
+    getAlarm: async () => null, sync: async () => {},
+  };
+  const ctx = { storage, blockConcurrencyWhile: fn => fn() };
+  const load = () => Object.assign(new Installation(ctx, bindings), { boat: {} });
+  return { install: load(), load };
+}
+
+test("invalid legacy stops stay latched across pause, status reads and restart", async () => {
+  const at = Date.now() - 1000;
+  for (const stoppedAt of [-1, 0, null, "1", at + 1, Date.now() + 60_000]) {
+    const { install, load } = localInstallation();
+    const resume = { stoppedAt, at, status: 202, confirmedAt: stoppedAt === 0 ? null : at };
+    install.save({ resume });
+    for (const [action, paused] of [["operator-status", false], ["pause", true], ["pause", true],
+      ["operator-status", true], ["unpause", false]]) {
+      const current = load();
+      const response = await current.fetch({ json: async () => ({ action }) });
+      assert.equal(response.status, 200);
+      const view = await response.json();
+      assert.equal(view.paused, paused);
+      assert.equal(view.resume, null);
+      assert.deepEqual(current.state.resume, resume);
+    }
+    const current = load();
+    const writes = [];
+    current.boat = {
+      machine: async () => ({ phase: "off", stoppedAt: Date.now() }),
+      capacity: async () => true, resume: async () => writes.push("resume"),
+      ready: async () => true, extend: async () => writes.push("extend"),
+    };
+    const generation = current.state.generation;
+    assert.equal((await current.observe(() => true, generation)).phase, "resume-unconfirmed");
+    current.save({ holdUntil: Date.now() + 120_000 });
+    current.boat.machine = async () => ({ phase: "running", expires: Date.now() + 60_000 });
+    assert.equal((await current.observe(null, generation)).phase, "ready");
+    assert.deepEqual(writes, []);
+    assert.deepEqual(load().state.resume, resume);
+  }
+});
+
+test("dispatch rechecks the stop after syncing intent and restores the previous receipt on clock rollback", async t => {
+  const { install, load } = localInstallation();
+  const now = Date.now();
+  const previous = { stoppedAt: now - 1000, at: now - 900, status: null, confirmedAt: now - 800 };
+  install.save({ resume: previous });
+  install.boat = { capacity: async () => true, resume: t.mock.fn(), machine: async () => ({ phase: "starting" }) };
+  install.ctx.storage.sync = async () => {
+    assert.equal(install.status().resume.stoppedAt, now);
+    t.mock.method(Date, "now", () => now - 1);
+  };
+  const result = await install.start({ stoppedAt: now }, () => true, 0);
+  assert.equal(result.phase, "unavailable");
+  assert.equal(install.boat.resume.mock.callCount(), 0);
+  assert.deepEqual(load().status().resume, previous);
+});
+
+test("an interrupted sync leaves a visible pending intent and prevents redispatch", async () => {
+  const { install, load } = localInstallation();
+  const stoppedAt = Date.now() - 1000;
+  install.boat.capacity = async () => true;
+  install.ctx.storage.sync = async () => { throw new Error("interrupted"); };
+  await assert.rejects(install.start({ stoppedAt }, () => true, 0), /interrupted/);
+  const current = load();
+  const receipt = current.status().resume;
+  assert.deepEqual(receipt, { stoppedAt, at: receipt.at, status: null, confirmedAt: null });
+  assert.equal((await current.start({ stoppedAt }, () => true, 0)).phase, "starting");
+  assert.equal((await current.start({ stoppedAt: stoppedAt + 1 }, () => true, 0)).phase, "resume-unconfirmed");
+  const paused = await current.fetch({ json: async () => ({ action: "pause" }) });
+  assert.deepEqual((await paused.json()).resume, receipt);
+  assert.deepEqual(load().status().resume, receipt);
+});
+
 test("simultaneous visits coalesce, lost resume survives restart, and readiness gates both HTTP and sockets", async t => {
   const h = await harness(t);
   const { cookie } = await h.login();
@@ -333,6 +455,7 @@ test("simultaneous visits coalesce, lost resume survives restart, and readiness 
   }
   await h.restart();
   assert.equal((await h.request("/pair", requestAs(cookie, doc))).status, 503);
+  assert.deepEqual((await (await h.operator("status")).json()).resume, pending.resume);
   assert.equal(h.path(sandbox + "/resume", "POST").length, 1);
 
   h.running();
@@ -521,6 +644,12 @@ test("denied or ambiguous renewals preserve the live lease and do not replay a P
   assert.equal(h.path(sandbox, "PATCH").length, 0);
   await h.restart();
   h.limits.keepGoing.enabled = false;
+  h.limits.keepGoing.mode = "invoice";
+  assert.equal((await get()).status, 200);
+  assert.equal((await (await h.operator("status")).json()).renewal, "limits");
+  assert.equal(h.path(sandbox, "PATCH").length, 0);
+  await h.restart();
+  h.limits.keepGoing.mode = "fail";
   h.extend = () => ({ disconnect: true });
   assert.equal((await get()).status, 200);
   assert.equal((await (await h.operator("status")).json()).renewal, "unconfirmed");

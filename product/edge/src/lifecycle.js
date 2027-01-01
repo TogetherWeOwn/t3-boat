@@ -1,4 +1,4 @@
-import { boatClient } from "./boat.js";
+import { boatClient, validStop } from "./boat.js";
 import { config, json } from "./protocol.js";
 
 const MINUTE = 60_000;
@@ -13,6 +13,12 @@ const WAKE_OBSERVE = 3 * MINUTE;
 const WAKE_POLL = 10_000;
 const NO_WAKE = { revision: 0, at: null, state: "idle" };
 const timestamp = value => Number.isSafeInteger(value) && value > 0 && value <= 8.64e15;
+
+// Older versions could persist a nonpositive stop. Keep the receipt as a
+// dispatch fence even when it cannot be shown to the operator.
+function validResume(resume) {
+  return resume === null || (timestamp(resume?.at) && validStop(resume.stoppedAt) && resume.stoppedAt <= resume.at);
+}
 
 export class Installation {
   constructor(ctx, env) {
@@ -117,8 +123,9 @@ export class Installation {
   }
 
   async start(machine, canWake, generation) {
-    if (machine.stoppedAt > Date.now()) return { phase: "unavailable" };
+    if (!validStop(machine.stoppedAt)) return { phase: "unavailable" };
     const previous = this.state.resume;
+    if (!validResume(previous)) return { phase: "resume-unconfirmed" };
     if (previous && machine.stoppedAt <= previous.stoppedAt) {
       const rejected = previous.status !== null && previous.status >= 400 && previous.status < 500;
       const waiting = !rejected && !previous.confirmedAt && Date.now() - previous.at < OFF_POLL_WINDOW;
@@ -131,10 +138,13 @@ export class Installation {
     if (!canWake()) return { phase: "off" };
 
     const intent = { stoppedAt: machine.stoppedAt, at: Date.now(), status: null, confirmedAt: null };
+    if (!validStop(intent.stoppedAt, intent.at)) return { phase: "unavailable" };
     this.save({ phase: "starting", resume: intent });
     await this.ctx.storage.sync();
-    if (!this.permitted(generation) || !canWake()) {
+    const valid = validStop(intent.stoppedAt);
+    if (!valid || !this.permitted(generation) || !canWake()) {
       this.save({ resume: previous });
+      if (!valid) return { phase: "unavailable" };
       return { phase: this.permitted(generation) ? "off" : "paused" };
     }
 
@@ -189,14 +199,15 @@ export class Installation {
     let expires = machine.expires;
     if (this.state.extension && expires > this.state.extension.expires &&
         this.state.renewal === "unconfirmed") this.save({ renewal: "extended" });
-    if (allowRenewal) expires = await this.renew(expires, generation);
+    const resume = this.state.resume;
+    const consistent = validResume(resume);
+    if (allowRenewal && consistent) expires = await this.renew(expires, generation);
     if (!this.permitted(generation)) return { phase: "paused" };
     if (expires <= Date.now()) return { phase: "lease-expired" };
 
-    const resume = this.state.resume;
     this.save({
       phase: "ready", expires, observedAt: Date.now(),
-      resume: resume && !resume.confirmedAt ? { ...resume, confirmedAt: Date.now() } : resume,
+      resume: consistent && resume && !resume.confirmedAt ? { ...resume, confirmedAt: Date.now() } : resume,
     });
     this.readyUntil = Date.now() + READY_CACHE;
     return { phase: "ready", expires };
@@ -231,7 +242,7 @@ export class Installation {
     return {
       phase, paused, observedAt, expiresAt: expires, ttlSeconds: expires === null ? null :
         Math.max(0, Math.floor((expires - now) / 1000)),
-      renewal, holdUntil, activityUntil, autoUntil, resume,
+      renewal, holdUntil, activityUntil, autoUntil, resume: validResume(resume) ? resume : null,
     };
   }
 

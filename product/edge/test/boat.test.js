@@ -14,7 +14,7 @@ const base = {
 };
 
 test("Boat machine readback recognizes only the pinned personal machine and known states", () => {
-  const inspect = sandbox => inspectMachine({ ok: true, sandbox }, conf);
+  const inspect = sandbox => inspectMachine({ ok: true, sandbox }, conf, now);
   const archived = { ...base, state: "archived" };
   assert.deepEqual(inspect(archived), { phase: "off", stoppedAt: Date.parse(base.stoppedAt) });
   for (const changes of [
@@ -37,9 +37,22 @@ test("Boat machine readback recognizes only the pinned personal machine and know
   }
   assert.equal(inspect({ ...stopped, stop: { status: "failed" } }), null);
   assert.equal(inspect({ ...stopped, archiveAfter: base.stoppedAt }), null);
-  assert.deepEqual(inspect({ ...base, state: "idle", archiveAfter: "2026-03-01T00:30:00+00:00" }),
+  assert.deepEqual(inspect({ ...base, state: "idle", stoppedAt: null, archiveAfter: "2026-03-01T00:30:00+00:00" }),
     { phase: "running", expires: now + 30 * 60_000 });
   assert.equal(inspect({ ...base, state: "idle", archiveAfter: "2026-03-01T00:00:00" }), null);
+});
+
+test("archived and completed stops require a positive timestamp no later than the observation", () => {
+  for (const state of [{ state: "archived" }, { state: "stopped", stop: { status: "completed" } }]) {
+    const inspect = stoppedAt => inspectMachine({ ok: true, sandbox: { ...base, ...state, stoppedAt } }, conf, now);
+    for (const ms of [1, now]) {
+      assert.deepEqual(inspect(new Date(ms).toISOString()), { phase: "off", stoppedAt: ms });
+    }
+    for (const value of [undefined, null, now, "bad", "1969-12-31T23:59:59.999Z",
+      "1970-01-01T01:00:00+01:00", new Date(now + 1).toISOString()]) {
+      assert.equal(inspect(value), null, `${state.state} ${value}`);
+    }
+  }
 });
 
 test("personal limits require explicit free capacity and enforce all start and time margins", () => {
@@ -48,10 +61,18 @@ test("personal limits require explicit free capacity and enforce all start and t
     subscriptionRemainingSeconds: 1200, planIncluded: { vmHoursRemaining: 2, periodEnd: "2026-03-01T01:00:00Z" },
     nextStartDollars: 0, starts: { minute: { remaining: 3 }, hour: { remaining: 3 }, day: { remaining: 3 } },
   };
-  assert.equal(included(allowance, now, true), true);
-  assert.equal(included(allowance, now, false), true);
+  for (const starting of [true, false]) {
+    for (const keepGoing of [{ enabled: false }, { enabled: false, mode: null }, { enabled: false, mode: "fail" }]) {
+      assert.equal(included({ ...allowance, keepGoing }, now, starting), true);
+    }
+    for (const mode of ["wallet", "invoice", "unknown", "FAIL", "", false, 0, {}, ["fail"]]) {
+      assert.equal(included({ ...allowance, keepGoing: { enabled: false, mode } }, now, starting),
+        false, JSON.stringify({ starting, mode }));
+    }
+  }
   for (const changes of [
-    { ok: false }, { keepGoing: null }, { keepGoing: { enabled: true } }, { keepGoing: { enabled: "false" } },
+    { ok: false }, { keepGoing: null }, { keepGoing: [] }, { keepGoing: { mode: "fail" } },
+    { keepGoing: { enabled: true } }, { keepGoing: { enabled: "false" } },
     { subscriptionRemainingSeconds: 1199 }, { subscriptionRemainingSeconds: "1200" },
     { teamId: "team" }, { linearSeats: 2 }, { nextSeat: {} },
     { planIncluded: { ...allowance.planIncluded, vmHoursRemaining: 0.3 } },
