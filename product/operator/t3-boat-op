@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from urllib import error, parse, request
 
 
@@ -34,6 +35,10 @@ PHASES = {"unknown", "running", "ready", "off", "starting", "stopping",
 
 
 class Invalid(Exception):
+    pass
+
+
+class NoReply(Invalid):
     pass
 
 
@@ -307,7 +312,7 @@ def exchange(url, headers, method="GET", data=None, json_response=True):
         with err:
             return err.code, None if json_response else err.headers
     except (OSError, ValueError, EOFError, http.client.HTTPException):
-        raise Invalid("HTTPS request failed") from None
+        raise NoReply("HTTPS request failed") from None
 
 
 def get_json(url, headers, operation, method="GET"):
@@ -321,7 +326,7 @@ def bearer(key):
 
 
 def worker_status(body):
-    require(matches(r"[a-z-]+", body.get("phase")) and body["phase"] in PHASES
+    require("mode" not in body and matches(r"[a-z-]+", body.get("phase")) and body["phase"] in PHASES
             and type(body.get("paused")) is bool and isinstance(body.get("renewal"), str)
             and body["renewal"] in {"idle", "limits", "unconfirmed", "extended"},
             "unexpected Worker status")
@@ -343,23 +348,54 @@ def worker_status(body):
     return {**result, "resume": resume}
 
 
+def trial_status(body, deadline, started):
+    message = "unexpected Worker trial status"
+    require(body.keys() == {"mode", "paused", "phase", "expiresAt", "ttlSeconds"}
+            and body["mode"] == "trial" and type(body["paused"]) is bool
+            and integer(body["expiresAt"]) and body["expiresAt"] == deadline
+            and integer(body["ttlSeconds"], 0, 1800), message)
+    # The Worker samples time during the exchange. Its final active second has TTL zero.
+    finished = time.time_ns() // 1_000_000
+    if body["phase"] == "expired":
+        require(deadline <= finished and body["ttlSeconds"] == 0, message)
+    else:
+        require(body["phase"] == ("paused" if body["paused"] else "active")
+                and started < deadline <= finished + 1_800_000
+                and (deadline - finished) // 1000 <= body["ttlSeconds"] <= (deadline - started) // 1000,
+                message)
+    return body
+
+
 def control(state, action="status", *, holds=None):
     origin = state["identity"]["PUBLIC_ORIGIN"] + "/_t3/operator/"
     headers = bearer(state["keys"]["OPERATOR_KEY"])
-    current = worker_status(get_json(origin + "status", headers, "Worker status"))
+    deadline = round(timestamp(state["trialUntil"]) * 1000) if "trialUntil" in state else None
+
+    def read(operation):
+        started = time.time_ns() // 1_000_000
+        if operation == "status":
+            body = get_json(origin + operation, headers, "Worker status")
+        else:
+            body = get_json(origin + operation, headers, "Worker control", "POST")
+        return worker_status(body) if deadline is None else trial_status(body, deadline, started)
+
+    current = read("status")
     if action == "status" or current["paused"] == (action == "pause"):
         return current
     if action == "unpause":
         boat_check(state, holds, "activate")
     paused = action == "pause"
     try:
-        result = worker_status(get_json(origin + action, headers, "Worker control", "POST"))
+        result = read(action)
         require(result["paused"] == paused, "Worker did not confirm the requested state")
         return result
-    except Invalid:
+    except Invalid as exc:
+        # A conflicting trial reply cannot be replaced by a later, valid observation.
+        if deadline is not None and not isinstance(exc, NoReply):
+            raise
         # The request may have committed. Observe once; never replay a POST here.
         try:
-            result = worker_status(get_json(origin + "status", headers, "Worker status"))
+            result = read("status")
             if result["paused"] == paused:
                 return result
         except Invalid:
