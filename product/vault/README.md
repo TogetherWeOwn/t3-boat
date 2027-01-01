@@ -79,15 +79,22 @@ the identical quiesced capture and parent pin.
 
 Set `generation` and `sha256` from the independent acceptance record. Copy
 the ciphertext to a caller-owned vault directory with its original filename
-and mode `0400`. Recover the identity separately.
+and mode `0400`. Recover the identity separately. Set `environment_id` from
+the independent runtime pin for this installation.
 
 ```sh
 "$vault_cli" verify --data-root "$data" --vault-dir "$vault_dir" --key "$key" \
-  --generation "$generation" --sha256 "$sha256"
+  --generation "$generation" --sha256 "$sha256" --expect-environment "$environment_id"
 
 "$vault_cli" restore --data-root "$data" --vault-dir "$vault_dir" --key "$key" \
-  --generation "$generation" --sha256 "$sha256"
+  --generation "$generation" --sha256 "$sha256" --expect-environment "$environment_id"
 ```
+
+With `--expect-environment`, the archived `.t3/userdata/environment-id` must be
+a regular file containing the pinned UUID with at most one final newline.
+Missing or mismatched identities block verification and installation. The
+operator always requests this check. Omit the option only for generic archive
+checks that do not establish which T3 environment would be restored.
 
 Both commands authenticate and fully read the pinned generation and emit the
 same receipt. Restore requires the original absolute path and an absent

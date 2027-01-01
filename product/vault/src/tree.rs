@@ -326,6 +326,7 @@ impl Attributes {
 
 pub struct Restore {
     directories: Vec<(PathBuf, Attributes)>,
+    pub environment_id: Option<Vec<u8>>,
 }
 
 impl Restore {
@@ -343,6 +344,7 @@ pub fn read<R: Read>(input: &mut R, root: &Path, stage: Option<&Path>) -> Result
     let mut seen: HashMap<PathBuf, (EntryType, Attributes)> = HashMap::new();
     let mut restore = Restore {
         directories: Vec::new(),
+        environment_id: None,
     };
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -391,17 +393,26 @@ pub fn read<R: Read>(input: &mut R, root: &Path, stage: Option<&Path>) -> Result
                 }
             }
             EntryType::Regular => {
+                // Use the authenticated entry itself, never a path on the live host.
+                // Replay the small prefix so restore preserves the original bytes.
+                let mut prefix: &[u8] = &[];
+                if path == Path::new(".t3/userdata/environment-id") && entry.size() <= 37 {
+                    let id = restore.environment_id.insert(Vec::new());
+                    entry.read_to_end(id)?;
+                    prefix = id;
+                }
+                let mut contents = prefix.chain(&mut entry);
                 let copied = if let Some(target) = target_path {
                     let mut file = OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .mode(0o600)
                         .open(target)?;
-                    let copied = io::copy(&mut entry, &mut file)?;
+                    let copied = io::copy(&mut contents, &mut file)?;
                     attr.apply(&file)?;
                     copied
                 } else {
-                    io::copy(&mut entry, &mut io::sink())?
+                    io::copy(&mut contents, &mut io::sink())?
                 };
                 ensure!(copied == entry.size(), "incomplete tar file");
             }

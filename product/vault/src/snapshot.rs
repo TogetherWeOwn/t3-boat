@@ -141,14 +141,22 @@ fn inspect_pin(
     pin: Pin,
     stage: Option<&Path>,
 ) -> Result<Checked> {
-    inspect_published(
+    let checked = inspect_published(
         paths,
         pin.generation.generation.get(),
         key,
         ceiling(&pin.generation),
         Some(&pin.sha256),
         stage,
-    )
+    )?;
+    if let Some(expected) = pin.expect_environment {
+        let archived = checked.tree.environment_id.as_deref();
+        ensure!(
+            archived.map(|id| id.strip_suffix(b"\n").unwrap_or(id)) == Some(expected.as_bytes()),
+            "archived T3 environment ID missing or mismatched"
+        );
+    }
+    Ok(checked)
 }
 
 fn inspect_published(

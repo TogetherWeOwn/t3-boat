@@ -90,6 +90,23 @@ struct Pin {
     /// Independently accepted ciphertext SHA-256.
     #[arg(long, value_parser = digest)]
     sha256: String,
+    /// Require the archived T3 environment ID to match this installation.
+    #[arg(long, value_parser = environment_id)]
+    expect_environment: Option<String>,
+}
+
+fn environment_id(value: &str) -> Result<String, &'static str> {
+    if value.len() == 36
+        && value != "00000000-0000-0000-0000-000000000000"
+        && value.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+        })
+    {
+        Ok(value.to_owned())
+    } else {
+        Err("expected a canonical T3 environment ID")
+    }
 }
 
 fn digest(value: &str) -> Result<String, &'static str> {

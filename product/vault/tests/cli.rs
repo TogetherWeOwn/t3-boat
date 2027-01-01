@@ -125,6 +125,63 @@ fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[test]
+fn environment_pin_checks_archived_bytes_before_acceptance_and_installation() {
+    let expected = "d1f6cf34-7197-465a-9331-8d9673806cb5";
+    let other = "11111111-2222-3333-4444-555555555555";
+    for (fixture, matches) in [
+        ("absent", false),
+        ("symlink", false),
+        ("directory", false),
+        ("oversized", false),
+        ("invalid", false),
+        ("empty", false),
+        (other, false),
+        (expected, true),
+        ("newline", true),
+    ] {
+        let case = Case::new();
+        let id = case.root.join(".t3/userdata/environment-id");
+        fs::create_dir_all(id.parent().unwrap()).unwrap();
+        match fixture {
+            "absent" => (),
+            "symlink" => {
+                fs::write(id.with_file_name("linked"), expected).unwrap();
+                symlink("linked", &id).unwrap();
+            }
+            "directory" => fs::create_dir(&id).unwrap(),
+            "oversized" => fs::write(&id, format!("{expected}\n\n")).unwrap(),
+            "invalid" => fs::write(&id, format!("{expected} ")).unwrap(),
+            "empty" => fs::write(&id, "").unwrap(),
+            "newline" => fs::write(&id, format!("{expected}\n")).unwrap(),
+            text => fs::write(&id, text).unwrap(),
+        }
+        let captured = receipt(case.snapshot("1", None));
+        let args = [
+            "--generation",
+            "1",
+            "--sha256",
+            pin(&captured),
+            "--expect-environment",
+            expected,
+        ];
+        case.park_root("source");
+        if matches {
+            assert_eq!(receipt(case.call("verify", &args)), captured);
+            assert_eq!(receipt(case.call("restore", &args)), captured);
+            assert_eq!(
+                fs::read(id).unwrap(),
+                fs::read(case.temp.path().join("source/.t3/userdata/environment-id")).unwrap()
+            );
+        } else {
+            for command in ["verify", "restore"] {
+                fail(case.call(command, &args), "archived T3 environment ID");
+                assert!(!case.root.exists());
+            }
+        }
+    }
+}
+
 fn interrupt_during_write(case: &Case, command: &str, extra: &[&str]) {
     let script = concat!(
         "import os, resource, signal, sys\n",

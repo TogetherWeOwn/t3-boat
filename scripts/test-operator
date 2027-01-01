@@ -347,9 +347,10 @@ import argparse, hashlib, json
 from pathlib import Path
 p = argparse.ArgumentParser()
 p.add_argument('command', choices=['verify'])
-for field in ('data-root', 'vault-dir', 'key', 'generation', 'sha256', 'max-bytes'):
+for field in ('data-root', 'vault-dir', 'key', 'generation', 'sha256', 'max-bytes', 'expect-environment'):
     p.add_argument('--' + field, required=True)
 a = p.parse_args()
+assert a.expect_environment == 'd1f6cf34-7197-465a-9331-8d9673806cb5'
 raw = (Path(a.vault_dir) / (a.generation + '.tar.age')).read_bytes()
 if hashlib.sha256(raw).hexdigest() != a.sha256 or len(raw) != int(a.max_bytes):
     raise SystemExit('synthetic-private-upstream-diagnostic')
@@ -407,6 +408,9 @@ print(json.dumps({**receipt, 'bytes': len(raw), 'sha256': a.sha256}))
             self.assertEqual(result.returncode, 0, result.stderr.decode())
             return result.stdout
 
+        identity = data / ".t3/userdata/environment-id"
+        identity.parent.mkdir(parents=True)
+        private(identity, ENV_ID + "\n")
         private(data / "draft", "first draft\n")
         vault("keygen")
         out = vault("snapshot", "--quiesced", "--generation", "1")
@@ -418,6 +422,15 @@ print(json.dumps({**receipt, 'bytes': len(raw), 'sha256': a.sha256}))
         for item in (first, second):
             result = self.op("export", *options, "--receipt", private(self.root / "receipt", item))
             self.assertEqual(result["sha256"], item["sha256"])
+        self.assertEqual(self.op("verify-backup", *options)["generation"], 2)
+        accepted = self.state / "backup.json"
+        pin = accepted.read_bytes()
+        private(identity, OTHER_ID + "\n")
+        third = json.loads(vault("snapshot", "--quiesced", "--generation", "3", "--parent-sha256", second["sha256"]))
+        # A healthy source tree cannot vouch for a different archived identity.
+        private(identity, ENV_ID)
+        self.op("export", *options, "--receipt", private(self.root / "receipt", third), ok=False)
+        self.assertEqual(accepted.read_bytes(), pin)
         self.assertEqual(self.op("verify-backup", *options)["generation"], 2)
         data.rename(self.root / "preserved-source")
         vault("restore", "--generation", "2", "--sha256", second["sha256"])

@@ -431,8 +431,10 @@ op export --vault-cli "$vault" --vault-dir "$vault_dir" --key "$key" --receipt "
 op verify-backup --vault-cli "$vault" --vault-dir "$vault_dir" --key "$key"
 ```
 
-`export` uses the real Vault verifier to authenticate and read the complete
-independent ciphertext, compares the full receipt, and syncs the artifact
+`export` and `verify-backup` require the T3 environment ID inside the
+authenticated archive to match the operator's installation pin. A missing
+or different identity leaves the accepted generation unchanged.
+`export` also compares the full receipt and syncs the artifact
 and vault directory before replacing the private accepted pin. The same
 verified receipt can be accepted again. A different receipt at the same
 generation, a gap, a bad parent, or a failed readback leaves the prior pin
@@ -617,7 +619,8 @@ op status
    sudo install -m 0400 "$generation.tar.age" "/root/t3-restore/artifacts/$generation.tar.age"
    sudo install -m 0600 restore.agekey /root/t3-restore/keys/restore.agekey
    restore_args=(--data-root /srv/t3-boat/data --vault-dir /root/t3-restore/artifacts
-     --key /root/t3-restore/keys/restore.agekey --generation "$generation" --sha256 "$sha")
+     --key /root/t3-restore/keys/restore.agekey --generation "$generation" --sha256 "$sha"
+     --expect-environment "$(cat source-environment-id)")
    sudo /opt/t3-boat/t3-boat-vault verify "${restore_args[@]}"
    # Inspect and confirm the installer's empty data tree before moving it aside.
    sudo find /srv/t3-boat/data -mindepth 1 -maxdepth 2 -ls

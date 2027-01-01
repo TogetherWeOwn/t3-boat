@@ -534,7 +534,7 @@ def backup(args, root, state):
         result = subprocess.run([
             str(args.vault_cli), "verify", "--data-root", data_root, "--vault-dir", str(args.vault_dir),
             "--key", str(args.key), "--generation", generation, "--sha256", candidate["sha256"],
-            "--max-bytes", str(candidate["bytes"]),
+            "--max-bytes", str(candidate["bytes"]), "--expect-environment", environment,
         ], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
         require(result.returncode == 0 and receipt(decode(result.stdout)) == candidate, "vault verification failed")
         after = (args.vault_dir / (generation + ".tar.age")).lstat()
